@@ -4,10 +4,9 @@ import argparse
 import json
 import sys
 from collections.abc import Sequence
-from pathlib import Path
 from typing import Any
 
-from dbmgr.definition import DefinitionValidationError, validate_definition
+from dbmgr.definition import DefinitionValidationError
 from dbmgr.identity import artifact_id
 from dbmgr.loading import (
     DefinitionLoadError,
@@ -16,13 +15,12 @@ from dbmgr.loading import (
     load_definition,
     load_lockfile,
 )
-from dbmgr.lockfile import LockfileValidationError, validate_lockfile
+from dbmgr.lockfile import LockfileValidationError
 from dbmgr.specification import (
     SpecificationValidationError,
     validate_index_specification,
     validate_source_specification,
 )
-
 
 EXIT_SUCCESS = 0
 EXIT_INVALID_INPUT = 2
@@ -43,7 +41,9 @@ def _build_parser() -> argparse.ArgumentParser:
         "validate-definition",
         help="validate a source or index definition",
     )
-    validate_definition_parser.add_argument("definition", help="definition YAML or JSON")
+    validate_definition_parser.add_argument(
+        "definition", help="definition YAML or JSON"
+    )
     validate_definition_parser.add_argument(
         "--json",
         action="store_true",
@@ -117,9 +117,7 @@ def _load_and_validate_specification(path: str) -> dict[str, Any]:
         elif kind == "index":
             validate_index_specification(specification)
         else:
-            raise ValueError(
-                f"{path}: $.kind: must be either \"source\" or \"index\""
-            )
+            raise ValueError(f'{path}: $.kind: must be either "source" or "index"')
     except SpecificationValidationError as error:
         raise ValueError(f"{path}: {error}") from error
 
@@ -160,8 +158,14 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     try:
         return _run_command(arguments)
-    except (DefinitionLoadError, LockfileLoadError, DefinitionValidationError,
-            LockfileValidationError, SpecificationValidationError, ValueError) as error:
+    except (
+        DefinitionLoadError,
+        LockfileLoadError,
+        DefinitionValidationError,
+        LockfileValidationError,
+        SpecificationValidationError,
+        ValueError,
+    ) as error:
         print(f"dbmgr: {error}", file=sys.stderr)
         return EXIT_INVALID_INPUT
     except FileNotFoundError as error:
