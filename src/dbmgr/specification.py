@@ -69,29 +69,13 @@ def _validate_path_declaration(
         _fail(f"{field_path}.type", f"must be one of: {allowed}")
 
 
-def validate_source_specification(specification: object) -> None:
-    """Validate a source artifact specification without modifying it.
-
-    This validates the source schema and canonical JSON value domain. It does
-    not access the filesystem or validate acquisition metadata.
-    """
-
-    try:
-        canonical_specification_bytes(specification)
-    except (TypeError, ValueError) as error:
-        raise SpecificationValidationError(f"$: {error}") from error
-
-    top_level = _require_exact_fields(
-        specification,
-        {"schema_version", "kind", "name", "release", "files", "outputs"},
-        "$",
-    )
-
+def _validate_source_metadata(top_level: Mapping[str, object]) -> None:
     schema_version = top_level["schema_version"]
     if type(schema_version) is not int or schema_version != 1:
         _fail("$.schema_version", "must be the integer 1")
 
-    if top_level["kind"] != "source" or not isinstance(top_level["kind"], str):
+    kind = top_level["kind"]
+    if kind != "source" or not isinstance(kind, str):
         _fail("$.kind", 'must be "source"')
 
     for field in ("name", "release"):
@@ -99,7 +83,8 @@ def validate_source_specification(specification: object) -> None:
         if not isinstance(value, str) or not value:
             _fail(f"$.{field}", "must be a nonempty string")
 
-    files = top_level["files"]
+
+def _validate_source_files(files: object) -> None:
     if not isinstance(files, list) or not files:
         _fail("$.files", "must be a nonempty list")
 
@@ -132,9 +117,9 @@ def validate_source_specification(specification: object) -> None:
                 'must be "upstream" or "local"',
             )
 
-    outputs = _require_exact_fields(
-        top_level["outputs"], {"tool_path", "required"}, "$.outputs"
-    )
+
+def _validate_outputs(value: object) -> None:
+    outputs = _require_exact_fields(value, {"tool_path", "required"}, "$.outputs")
     _validate_path_declaration(
         outputs["tool_path"],
         "$.outputs.tool_path",
@@ -153,3 +138,25 @@ def validate_source_specification(specification: object) -> None:
         if required_path in seen_required_paths:
             _fail(f"{field_path}.path", "duplicates a previous required path")
         seen_required_paths.add(required_path)
+
+
+def validate_source_specification(specification: object) -> None:
+    """Validate a source artifact specification without modifying it.
+
+    This validates the source schema and canonical JSON value domain. It does
+    not access the filesystem or validate acquisition metadata.
+    """
+
+    try:
+        canonical_specification_bytes(specification)
+    except (TypeError, ValueError) as error:
+        raise SpecificationValidationError(f"$: {error}") from error
+
+    top_level = _require_exact_fields(
+        specification,
+        {"schema_version", "kind", "name", "release", "files", "outputs"},
+        "$",
+    )
+    _validate_source_metadata(top_level)
+    _validate_source_files(top_level["files"])
+    _validate_outputs(top_level["outputs"])
