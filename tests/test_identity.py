@@ -33,9 +33,12 @@ def test_array_order_and_value_changes_change_id() -> None:
 
 
 def test_accepts_integers_booleans_and_null() -> None:
-    assert canonical_specification_bytes(
-        {"integer": 42, "true": True, "false": False, "null": None}
-    ) == b'{"false":false,"integer":42,"null":null,"true":true}'
+    assert (
+        canonical_specification_bytes(
+            {"integer": 42, "true": True, "false": False, "null": None}
+        )
+        == b'{"false":false,"integer":42,"null":null,"true":true}'
+    )
 
 
 @pytest.mark.parametrize(
