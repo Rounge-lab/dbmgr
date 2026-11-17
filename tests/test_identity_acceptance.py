@@ -37,8 +37,7 @@ def test_canonical_serialization_matches_golden_vector() -> None:
 
     assert canonical_specification_bytes(specification) == b'{"a":1}'
     assert (
-        artifact_id(specification)
-        == "sha256:015abd7f5cc57a2dd94b7590f04ad808"
+        artifact_id(specification) == "sha256:015abd7f5cc57a2dd94b7590f04ad808"
         "4273905ee33ec5cebeae62276a97f862"
     )
 
