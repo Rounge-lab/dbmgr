@@ -74,11 +74,7 @@ def test_validates_source_acquisition() -> None:
     [
         ({"files": []}, "nonempty list"),
         (
-            {
-                "files": [
-                    {"path": "other.file", "urls": ["https://example.org/file"]}
-                ]
-            },
+            {"files": [{"path": "other.file", "urls": ["https://example.org/file"]}]},
             "must match a path declared",
         ),
         (
@@ -103,8 +99,10 @@ def test_validates_source_acquisition() -> None:
             },
             "absolute HTTP",
         ),
-        ({"files": [{"path": "../outside", "urls": ["https://example.org/file"]}]},
-         "must not contain '.' or '..'"),
+        (
+            {"files": [{"path": "../outside", "urls": ["https://example.org/file"]}]},
+            "must not contain '.' or '..'",
+        ),
     ],
 )
 def test_rejects_invalid_source_acquisition(
@@ -149,9 +147,7 @@ def test_validates_index_definition_with_unresolved_input_name() -> None:
             "unknown field",
         ),
         (
-            lambda definition: definition.update(
-                {"acquisition": {"files": []}}
-            ),
+            lambda definition: definition.update({"acquisition": {"files": []}}),
             "unknown field",
         ),
         (

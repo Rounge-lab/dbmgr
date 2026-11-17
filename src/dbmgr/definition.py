@@ -1,6 +1,5 @@
 """Validation for in-memory source and index artifact definitions."""
 
-from collections.abc import Mapping
 from typing import NoReturn, cast
 
 from dbmgr.identity import canonical_specification_bytes
