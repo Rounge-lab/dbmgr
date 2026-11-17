@@ -1,5 +1,4 @@
 from copy import deepcopy
-import re
 from typing import Any
 
 import pytest
@@ -126,9 +125,7 @@ def test_acquisition_metadata_does_not_affect_artifact_id() -> None:
         (
             lambda lock: lock["artifacts"][next(iter(lock["artifacts"]))][
                 "acquisition"
-            ]["files"][0].update(
-                {"urls": ["https://user:password@example.org/file"]}
-            ),
+            ]["files"][0].update({"urls": ["https://user:password@example.org/file"]}),
             "embedded credentials",
         ),
         (
