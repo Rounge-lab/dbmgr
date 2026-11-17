@@ -24,19 +24,7 @@ def _fail(field_path: str, message: str) -> NoReturn:
     raise DefinitionValidationError(f"{field_path}: {message}")
 
 
-def validate_definition(definition: object) -> None:
-    """Validate a pipeline source or index definition without modifying it.
-
-    Input names on index definitions remain unresolved artifact names. This
-    function does not calculate identities, resolve references, or access the
-    filesystem.
-    """
-
-    try:
-        canonical_specification_bytes(definition)
-    except (TypeError, ValueError) as error:
-        raise DefinitionValidationError(f"$: {error}") from error
-
+def _validate_definition_fields(definition: object) -> None:
     if not isinstance(definition, dict):
         _fail("$", "must be an object")
 
@@ -56,15 +44,12 @@ def validate_definition(definition: object) -> None:
         if "acquisition" in source:
             file_entries = cast(list[dict[str, object]], source["files"])
             declared_paths = {cast(str, entry["path"]) for entry in file_entries}
-            try:
-                validate_acquisition(
-                    source["acquisition"],
-                    "$.acquisition",
-                    declared_paths,
-                    DefinitionValidationError,
-                )
-            except SpecificationValidationError as error:
-                raise DefinitionValidationError(str(error)) from error
+            validate_acquisition(
+                source["acquisition"],
+                "$.acquisition",
+                declared_paths,
+                DefinitionValidationError,
+            )
         return
 
     if kind == "index":
@@ -90,3 +75,22 @@ def validate_definition(definition: object) -> None:
         return
 
     _fail("$.kind", 'must be either "source" or "index"')
+
+
+def validate_definition(definition: object) -> None:
+    """Validate a pipeline source or index definition without modifying it.
+
+    Input names on index definitions remain unresolved artifact names. This
+    function does not calculate identities, resolve references, or access the
+    filesystem.
+    """
+
+    try:
+        canonical_specification_bytes(definition)
+    except (TypeError, ValueError) as error:
+        raise DefinitionValidationError(f"$: {error}") from error
+
+    try:
+        _validate_definition_fields(definition)
+    except SpecificationValidationError as error:
+        raise DefinitionValidationError(str(error)) from error
