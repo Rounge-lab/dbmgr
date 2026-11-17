@@ -86,7 +86,7 @@ def _emit_success(payload: dict[str, object], message: str, as_json: bool) -> No
 
 
 def _validate_definition_command(path: str, as_json: bool) -> int:
-    definition = load_definition(path)
+    load_definition(path)
     _emit_success(
         {"valid": True, "path": path, "type": "definition"},
         f"Valid definition: {path}",
