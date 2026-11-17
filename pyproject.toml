@@ -119,7 +119,7 @@ pre-commit-install = "pre-commit install --install-hooks"
 typecheck = "pyright"
 lint = { depends-on = ["ruff-check", "ruff-format-check"] }
 lint-fix = { depends-on = ["ruff-format", "ruff-check-fix"] }
-test = { depends-on = ["lint", "pytest"] }
+test = { depends-on = ["lint", "typecheck", "pytest"] }
 
 [tool.pixi.feature.docs.tasks]
 docs = { cmd = "sphinx-build -M html ./source ./build --fail-on-warning", cwd = "docs" }
