@@ -1,8 +1,8 @@
 """Validation for source and index artifact specifications."""
 
 import re
-from collections.abc import AbstractSet, Mapping
-from typing import NoReturn, cast
+from collections.abc import Mapping
+from typing import AbstractSet, NoReturn, cast
 
 from dbmgr.identity import canonical_specification_bytes
 
