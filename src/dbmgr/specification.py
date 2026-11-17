@@ -132,7 +132,9 @@ def validate_source_specification(specification: object) -> None:
                 'must be "upstream" or "local"',
             )
 
-    outputs = _require_exact_fields(top_level["outputs"], {"tool_path", "required"}, "$.outputs")
+    outputs = _require_exact_fields(
+        top_level["outputs"], {"tool_path", "required"}, "$.outputs"
+    )
     _validate_path_declaration(
         outputs["tool_path"],
         "$.outputs.tool_path",
