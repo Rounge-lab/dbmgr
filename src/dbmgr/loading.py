@@ -5,8 +5,9 @@ strings such as ``"1.8.0"`` to ensure they are interpreted as strings.
 """
 
 import json
+from collections.abc import Hashable
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 import yaml
 from yaml.constructor import ConstructorError
@@ -30,7 +31,7 @@ class _UniqueKeySafeLoader(yaml.SafeLoader):
         self,
         node: MappingNode,
         deep: bool = False,
-    ) -> dict[str, object]:
+    ) -> dict[Hashable, Any]:
         if not isinstance(node, MappingNode):
             raise ConstructorError(
                 None,
@@ -39,7 +40,7 @@ class _UniqueKeySafeLoader(yaml.SafeLoader):
                 node.start_mark,
             )
 
-        mapping: dict[str, object] = {}
+        mapping: dict[Hashable, Any] = {}
         for key_node, value_node in node.value:
             if key_node.tag == "tag:yaml.org,2002:merge":
                 raise ConstructorError(
@@ -125,8 +126,11 @@ def load_lockfile(path: str | Path) -> dict[str, object]:
                 object_pairs_hook=_reject_duplicate_json_keys,
             )
         else:
-            with _UniqueKeySafeLoader(text) as loader:
+            loader = _UniqueKeySafeLoader(text)
+            try:
                 parsed = loader.get_single_data()
+            finally:
+                loader.dispose()
     except (json.JSONDecodeError, _DuplicateJSONKeyError, yaml.YAMLError) as error:
         location = _parser_location(error)
         location_suffix = f" ({location})" if location else ""
