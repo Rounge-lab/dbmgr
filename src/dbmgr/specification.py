@@ -88,7 +88,7 @@ def _validate_metadata(
 
     kind = top_level["kind"]
     if not isinstance(kind, str) or kind != expected_kind:
-        _fail(f"$.kind", f'must be "{expected_kind}"')
+        _fail("$.kind", f'must be "{expected_kind}"')
 
     for field in ("name", "release"):
         value = top_level[field]
@@ -201,9 +201,8 @@ def _validate_index_inputs(inputs: object) -> None:
         seen_names.add(name)
 
         input_artifact_id = entry["artifact_id"]
-        if (
-            not isinstance(input_artifact_id, str)
-            or not _ARTIFACT_ID_PATTERN.fullmatch(input_artifact_id)
+        if not isinstance(input_artifact_id, str) or not _ARTIFACT_ID_PATTERN.fullmatch(
+            input_artifact_id
         ):
             _fail(
                 f"{field_path}.artifact_id",

@@ -55,7 +55,9 @@ def valid_index_specification(
         "builder": {
             "name": "tool-x",
             "version": "2.4",
-            "parameters": parameters if parameters is not None else {"mode": "sensitive"},
+            "parameters": parameters
+            if parameters is not None
+            else {"mode": "sensitive"},
         },
         "outputs": {
             "tool_path": {"path": "data/index", "type": "prefix"},
