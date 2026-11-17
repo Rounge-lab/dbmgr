@@ -109,7 +109,9 @@ def test_rejects_invalid_specifications(mutate, field_path: str) -> None:
     specification = valid_source_specification()
     mutate(specification)
 
-    with pytest.raises(SpecificationValidationError, match=field_path.replace("$", r"\$")):
+    with pytest.raises(
+        SpecificationValidationError, match=field_path.replace("$", r"\$")
+    ):
         validate_source_specification(specification)
 
 
