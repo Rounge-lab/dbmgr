@@ -192,6 +192,85 @@ def _validate_requirements(
                 )
 
 
+def _validate_artifacts(
+    artifacts_value: object,
+) -> tuple[set[str], dict[str, Mapping[str, object]]]:
+    if not isinstance(artifacts_value, dict):
+        _fail("$.artifacts", "must be an object")
+
+    artifacts = cast(dict[str, object], artifacts_value)
+    artifact_ids: set[str] = set(artifacts)
+    specifications: dict[str, Mapping[str, object]] = {}
+
+    for artifact_id_value, artifact_value in artifacts.items():
+        artifact_path = f"$.artifacts.{artifact_id_value}"
+        if not isinstance(artifact_id_value, str) or not _ARTIFACT_ID_PATTERN.fullmatch(
+            artifact_id_value
+        ):
+            _fail(
+                "$.artifacts",
+                "keys must be sha256: followed by 64 lowercase hexadecimal characters",
+            )
+
+        artifact_entry = _require_fields(
+            artifact_value,
+            {"specification"},
+            artifact_path,
+            optional_fields={"acquisition"},
+        )
+        specification_value = artifact_entry["specification"]
+        kind = _validate_artifact_specification(
+            specification_value,
+            f"{artifact_path}.specification",
+        )
+        specification = cast(Mapping[str, object], specification_value)
+
+        calculated_id = artifact_id(specification_value)
+        if calculated_id != artifact_id_value:
+            _fail(
+                f"{artifact_path}.specification",
+                f"ID mismatch; specification calculates to {calculated_id}",
+            )
+
+        if "acquisition" in artifact_entry:
+            if kind != "source":
+                _fail(
+                    f"{artifact_path}.acquisition",
+                    "is only valid for source artifacts",
+                )
+            source_paths = {
+                cast(str, file_entry["path"])
+                for file_entry in cast(list[dict[str, object]], specification["files"])
+            }
+            _validate_acquisition(
+                artifact_entry["acquisition"],
+                f"{artifact_path}.acquisition",
+                source_paths,
+            )
+
+        specifications[artifact_id_value] = specification
+
+    return artifact_ids, specifications
+
+
+def _validate_input_references(
+    specifications: Mapping[str, Mapping[str, object]],
+    artifact_ids: set[str],
+) -> None:
+    for artifact_id_value, specification in specifications.items():
+        if specification.get("kind") != "index":
+            continue
+        inputs = cast(list[dict[str, object]], specification["inputs"])
+        for input_index, input_entry in enumerate(inputs):
+            input_id = cast(str, input_entry["artifact_id"])
+            if input_id not in artifact_ids:
+                _fail(
+                    f"$.artifacts.{artifact_id_value}.specification.inputs"
+                    f"[{input_index}].artifact_id",
+                    "references an artifact missing from the lockfile",
+                )
+
+
 def _reject_input_cycles(
     specifications: Mapping[str, Mapping[str, object]],
 ) -> None:
@@ -250,74 +329,7 @@ def validate_lockfile(lockfile: object) -> None:
     if type(schema_version) is not int or schema_version != 1:
         _fail("$.schema_version", "must be the integer 1")
 
-    artifacts_value = top_level["artifacts"]
-    if not isinstance(artifacts_value, dict):
-        _fail("$.artifacts", "must be an object")
-
-    artifacts = cast(dict[str, object], artifacts_value)
-    artifact_ids: set[str] = set(artifacts)
-    specifications: dict[str, Mapping[str, object]] = {}
-
-    for artifact_id_value, artifact_value in artifacts.items():
-        artifact_path = f"$.artifacts.{artifact_id_value}"
-        if not isinstance(artifact_id_value, str) or not _ARTIFACT_ID_PATTERN.fullmatch(
-            artifact_id_value
-        ):
-            _fail(
-                "$.artifacts",
-                "keys must be sha256: followed by 64 lowercase hexadecimal characters",
-            )
-
-        artifact_entry = _require_fields(
-            artifact_value,
-            {"specification"},
-            artifact_path,
-            optional_fields={"acquisition"},
-        )
-        specification_value = artifact_entry["specification"]
-        kind = _validate_artifact_specification(
-            specification_value,
-            f"{artifact_path}.specification",
-        )
-        specification = cast(Mapping[str, object], specification_value)
-
-        calculated_id = artifact_id(specification_value)
-        if calculated_id != artifact_id_value:
-            _fail(
-                f"{artifact_path}.specification",
-                f"ID mismatch; specification calculates to {calculated_id}",
-            )
-
-        if "acquisition" in artifact_entry:
-            if kind != "source":
-                _fail(
-                    f"{artifact_path}.acquisition",
-                    "is only valid for source artifacts",
-                )
-            source_paths = {
-                cast(str, file_entry["path"])
-                for file_entry in cast(list[dict[str, object]], specification["files"])
-            }
-            _validate_acquisition(
-                artifact_entry["acquisition"],
-                f"{artifact_path}.acquisition",
-                source_paths,
-            )
-
-        specifications[artifact_id_value] = specification
-
-    for artifact_id_value, specification in specifications.items():
-        if specification.get("kind") != "index":
-            continue
-        inputs = cast(list[dict[str, object]], specification["inputs"])
-        for input_index, input_entry in enumerate(inputs):
-            input_id = cast(str, input_entry["artifact_id"])
-            if input_id not in artifact_ids:
-                _fail(
-                    f"$.artifacts.{artifact_id_value}.specification.inputs"
-                    f"[{input_index}].artifact_id",
-                    "references an artifact missing from the lockfile",
-                )
-
+    artifact_ids, specifications = _validate_artifacts(top_level["artifacts"])
+    _validate_input_references(specifications, artifact_ids)
     _validate_requirements(top_level["requirements"], artifact_ids)
     _reject_input_cycles(specifications)
