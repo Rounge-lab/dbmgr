@@ -1,5 +1,5 @@
-from copy import deepcopy
 import re
+from copy import deepcopy
 from typing import Any
 
 import pytest
@@ -113,9 +113,7 @@ def test_rejects_invalid_specifications(mutate, field_path: str) -> None:
     specification = valid_source_specification()
     mutate(specification)
 
-    with pytest.raises(
-        SpecificationValidationError, match=re.escape(field_path)
-    ):
+    with pytest.raises(SpecificationValidationError, match=re.escape(field_path)):
         validate_source_specification(specification)
 
 
