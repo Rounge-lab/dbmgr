@@ -88,7 +88,7 @@ def test_rejects_cyclic_list() -> None:
     cyclic: list[object] = []
     cyclic.append(cyclic)
 
-    with pytest.raises(TypeError):
+    with pytest.raises(ValueError, match="Cyclic"):
         canonical_specification_bytes({"cycle": cyclic})
 
 
