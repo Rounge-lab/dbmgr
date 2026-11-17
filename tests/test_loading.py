@@ -85,7 +85,7 @@ def test_rejects_nested_duplicate_yaml_keys(tmp_path: Path) -> None:
         encoding="utf-8",
     )
 
-    with pytest.raises(LockfileLoadError, match=r"duplicate\.yaml.*line 7, column"):
+    with pytest.raises(LockfileLoadError, match=r"duplicate\.yaml.*line 6, column"):
         load_lockfile(path)
 
 
