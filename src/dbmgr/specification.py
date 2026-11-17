@@ -1,8 +1,8 @@
 """Validation for source and index artifact specifications."""
 
 import re
-from collections.abc import Mapping
-from typing import AbstractSet, NoReturn, cast
+from collections.abc import Mapping, Set
+from typing import NoReturn, cast
 
 from dbmgr.identity import canonical_specification_bytes
 
@@ -24,7 +24,7 @@ def _require_exact_fields(
     value: object,
     expected_fields: set[str],
     field_path: str,
-    allowed_fields: AbstractSet[str] = frozenset(),
+    allowed_fields: Set[str] = frozenset(),
 ) -> Mapping[str, object]:
     if not isinstance(value, dict):
         _fail(field_path, "must be an object")
