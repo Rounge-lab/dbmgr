@@ -1,6 +1,5 @@
 from copy import deepcopy
 from typing import Any
-from urllib.parse import quote
 
 import pytest
 
@@ -94,9 +93,10 @@ def test_acquisition_metadata_does_not_affect_artifact_id() -> None:
     ("mutate", "message"),
     [
         (
-            lambda lock: lock["artifacts"][next(iter(lock["artifacts"]))][
-                "acquisition"
-            ]["extra"] == "unexpected",
+            lambda lock: (
+                lock["artifacts"][next(iter(lock["artifacts"]))]["acquisition"]["extra"]
+                == "unexpected"
+            ),
             "unknown field",
         ),
         (
@@ -126,9 +126,7 @@ def test_acquisition_metadata_does_not_affect_artifact_id() -> None:
         (
             lambda lock: lock["artifacts"][next(iter(lock["artifacts"]))][
                 "acquisition"
-            ]["files"][0].update(
-                {"urls": ["https://user:password@example.org/file"]}
-            ),
+            ]["files"][0].update({"urls": ["https://user:password@example.org/file"]}),
             "embedded credentials",
         ),
         (

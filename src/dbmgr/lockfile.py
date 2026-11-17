@@ -79,7 +79,11 @@ def _validate_url(value: object, field_path: str) -> None:
     except ValueError:
         _fail(field_path, "must be a valid HTTP(S) URL")
 
-    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc or not hostname:
+    if (
+        parsed.scheme.lower() not in ("http", "https")
+        or not parsed.netloc
+        or not hostname
+    ):
         _fail(field_path, "must be an absolute HTTP(S) URL")
     if parsed.username is not None or parsed.password is not None:
         _fail(field_path, "must not contain embedded credentials")
@@ -183,7 +187,9 @@ def _validate_requirements(
                 _fail(candidate_path, "duplicates a previous acceptable artifact ID")
             seen_ids.add(candidate)
             if candidate not in artifact_ids:
-                _fail(candidate_path, "references an artifact missing from the lockfile")
+                _fail(
+                    candidate_path, "references an artifact missing from the lockfile"
+                )
 
 
 def _reject_input_cycles(
