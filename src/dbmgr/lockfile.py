@@ -3,11 +3,11 @@
 import re
 from collections.abc import Mapping
 from typing import NoReturn, cast
-from urllib.parse import urlsplit
 
 from dbmgr.identity import artifact_id, canonical_specification_bytes
 from dbmgr.specification import (
     SpecificationValidationError,
+    validate_acquisition,
     validate_index_specification,
     validate_source_specification,
 )
@@ -18,7 +18,6 @@ class LockfileValidationError(ValueError):
 
 
 _ARTIFACT_ID_PATTERN = re.compile(r"sha256:[0-9a-f]{64}\Z")
-_WINDOWS_DRIVE_PATTERN = re.compile(r"[A-Za-z]:")
 
 
 def _fail(field_path: str, message: str) -> NoReturn:
@@ -44,86 +43,6 @@ def _require_fields(
         _fail(f"{field_path}.{field}", "missing required field")
 
     return mapping
-
-
-def _validate_relative_path(value: object, field_path: str) -> str:
-    if not isinstance(value, str) or not value:
-        _fail(field_path, "must be a nonempty relative POSIX path")
-    if "\x00" in value:
-        _fail(field_path, "must not contain NUL")
-    if "\\" in value:
-        _fail(field_path, "must use POSIX path separators")
-    if value.startswith("/") or _WINDOWS_DRIVE_PATTERN.match(value):
-        _fail(field_path, "must be relative")
-
-    components = value.split("/")
-    if any(component == "" for component in components):
-        _fail(field_path, "must not contain empty path components")
-    if any(component in (".", "..") for component in components):
-        _fail(field_path, "must not contain '.' or '..' path components")
-
-    return value
-
-
-def _validate_url(value: object, field_path: str) -> None:
-    if not isinstance(value, str) or not value:
-        _fail(field_path, "must be a nonempty HTTP(S) URL")
-    if any(character.isspace() or ord(character) < 32 for character in value):
-        _fail(field_path, "must not contain whitespace or control characters")
-
-    try:
-        parsed = urlsplit(value)
-        hostname = parsed.hostname
-        # Accessing port also validates malformed port syntax.
-        _port = parsed.port
-    except ValueError:
-        _fail(field_path, "must be a valid HTTP(S) URL")
-
-    if (
-        parsed.scheme.lower() not in ("http", "https")
-        or not parsed.netloc
-        or not hostname
-    ):
-        _fail(field_path, "must be an absolute HTTP(S) URL")
-    if parsed.username is not None or parsed.password is not None:
-        _fail(field_path, "must not contain embedded credentials")
-
-
-def _validate_acquisition(
-    acquisition: object,
-    field_path: str,
-    declared_source_paths: set[str],
-) -> None:
-    acquisition_mapping = _require_fields(
-        acquisition,
-        {"files"},
-        field_path,
-    )
-    files = acquisition_mapping["files"]
-    if not isinstance(files, list) or not files:
-        _fail(f"{field_path}.files", "must be a nonempty list")
-
-    seen_paths: set[str] = set()
-    for index, file_entry in enumerate(files):
-        entry_path = f"{field_path}.files[{index}]"
-        entry = _require_fields(file_entry, {"path", "urls"}, entry_path)
-
-        path = _validate_relative_path(entry["path"], f"{entry_path}.path")
-        if path in seen_paths:
-            _fail(f"{entry_path}.path", "duplicates a previous acquisition path")
-        seen_paths.add(path)
-
-        if path not in declared_source_paths:
-            _fail(
-                f"{entry_path}.path",
-                "must match a path declared by the source specification",
-            )
-
-        urls = entry["urls"]
-        if not isinstance(urls, list) or not urls:
-            _fail(f"{entry_path}.urls", "must be a nonempty list")
-        for url_index, url in enumerate(urls):
-            _validate_url(url, f"{entry_path}.urls[{url_index}]")
 
 
 def _validate_artifact_specification(
@@ -242,10 +161,11 @@ def _validate_artifacts(
                 cast(str, file_entry["path"])
                 for file_entry in cast(list[dict[str, object]], specification["files"])
             }
-            _validate_acquisition(
+            validate_acquisition(
                 artifact_entry["acquisition"],
                 f"{artifact_path}.acquisition",
                 source_paths,
+                LockfileValidationError,
             )
 
         specifications[artifact_id_value] = specification

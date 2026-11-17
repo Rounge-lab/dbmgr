@@ -1,4 +1,4 @@
-"""Load and validate artifact lockfiles from YAML or JSON.
+"""Load and validate artifact definitions and lockfiles from YAML or JSON.
 
 YAML scalar interpretation follows PyYAML's safe loader. Quote version-like
 strings such as ``"1.8.0"`` to ensure they are interpreted as strings.
@@ -13,11 +13,16 @@ import yaml
 from yaml.constructor import ConstructorError
 from yaml.nodes import MappingNode
 
+from dbmgr.definition import DefinitionValidationError, validate_definition
 from dbmgr.lockfile import LockfileValidationError, validate_lockfile
 
 
 class LockfileLoadError(ValueError):
     """Raised when a lockfile cannot be parsed or fails schema validation."""
+
+
+class DefinitionLoadError(ValueError):
+    """Raised when a definition cannot be parsed or fails schema validation."""
 
 
 class _DuplicateJSONKeyError(ValueError):
@@ -95,6 +100,40 @@ def _parser_location(error: Exception) -> str:
     return ""
 
 
+def _parse_document(path: str | Path, error_type: type[ValueError]) -> object:
+    """Read and parse a YAML or JSON document using the shared safe rules."""
+
+    filename = Path(path)
+    extension = filename.suffix.lower()
+    if extension not in {".yaml", ".yml", ".json"}:
+        raise error_type(
+            f"{filename}: unsupported document extension {filename.suffix!r}; "
+            "expected .yaml, .yml, or .json"
+        )
+
+    try:
+        text = filename.read_bytes().decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise error_type(f"{filename}: input is not valid UTF-8") from error
+
+    try:
+        if extension == ".json":
+            return json.loads(
+                text,
+                object_pairs_hook=_reject_duplicate_json_keys,
+            )
+
+        loader = _UniqueKeySafeLoader(text)
+        try:
+            return loader.get_single_data()
+        finally:
+            loader.dispose()
+    except (json.JSONDecodeError, _DuplicateJSONKeyError, yaml.YAMLError) as error:
+        location = _parser_location(error)
+        location_suffix = f" ({location})" if location else ""
+        raise error_type(f"{filename}{location_suffix}: {error}") from error
+
+
 def load_lockfile(path: str | Path) -> dict[str, object]:
     """Read, parse, and validate a YAML or JSON lockfile.
 
@@ -107,38 +146,28 @@ def load_lockfile(path: str | Path) -> dict[str, object]:
     """
 
     filename = Path(path)
-    extension = filename.suffix.lower()
-    if extension not in {".yaml", ".yml", ".json"}:
-        raise LockfileLoadError(
-            f"{filename}: unsupported lockfile extension {filename.suffix!r}; "
-            "expected .yaml, .yml, or .json"
-        )
-
-    try:
-        text = filename.read_bytes().decode("utf-8")
-    except UnicodeDecodeError as error:
-        raise LockfileLoadError(f"{filename}: input is not valid UTF-8") from error
-
-    try:
-        if extension == ".json":
-            parsed: object = json.loads(
-                text,
-                object_pairs_hook=_reject_duplicate_json_keys,
-            )
-        else:
-            loader = _UniqueKeySafeLoader(text)
-            try:
-                parsed = loader.get_single_data()
-            finally:
-                loader.dispose()
-    except (json.JSONDecodeError, _DuplicateJSONKeyError, yaml.YAMLError) as error:
-        location = _parser_location(error)
-        location_suffix = f" ({location})" if location else ""
-        raise LockfileLoadError(f"{filename}{location_suffix}: {error}") from error
+    parsed = _parse_document(filename, LockfileLoadError)
 
     try:
         validate_lockfile(parsed)
     except LockfileValidationError as error:
         raise LockfileLoadError(f"{filename}: {error}") from error
+
+    return cast(dict[str, object], parsed)
+
+
+def load_definition(path: str | Path) -> dict[str, object]:
+    """Read, parse, and validate a YAML or JSON artifact definition.
+
+    Filesystem ``OSError`` exceptions are allowed to propagate.
+    """
+
+    filename = Path(path)
+    parsed = _parse_document(filename, DefinitionLoadError)
+
+    try:
+        validate_definition(parsed)
+    except DefinitionValidationError as error:
+        raise DefinitionLoadError(f"{filename}: {error}") from error
 
     return cast(dict[str, object], parsed)

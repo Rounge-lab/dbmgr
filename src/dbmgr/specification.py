@@ -3,6 +3,7 @@
 import re
 from collections.abc import Mapping, Set
 from typing import NoReturn, cast
+from urllib.parse import urlsplit
 
 from dbmgr.identity import canonical_specification_bytes
 
@@ -154,11 +155,140 @@ def _validate_outputs(value: object) -> None:
         seen_required_paths.add(required_path)
 
 
+def _validate_builder(value: object) -> None:
+    builder = _require_exact_fields(
+        value,
+        {"name", "version", "parameters"},
+        "$.builder",
+    )
+
+    for field in ("name", "version"):
+        field_value = builder[field]
+        if not isinstance(field_value, str) or not field_value:
+            _fail(f"$.builder.{field}", "must be a nonempty string")
+
+    if not isinstance(builder["parameters"], dict):
+        _fail("$.builder.parameters", "must be an object")
+
+
+def _validate_constraints(top_level: Mapping[str, object]) -> None:
+    if "constraints" in top_level and not isinstance(top_level["constraints"], dict):
+        _fail("$.constraints", "must be an object")
+
+
 def _validate_canonical_domain(specification: object) -> None:
     try:
         canonical_specification_bytes(specification)
     except (TypeError, ValueError) as error:
         raise SpecificationValidationError(f"$: {error}") from error
+
+
+def validate_acquisition(
+    acquisition: object,
+    field_path: str,
+    declared_source_paths: set[str],
+    error_type: type[ValueError],
+) -> None:
+    """Validate source acquisition metadata using the requested error type."""
+
+    def fail(path: str, message: str) -> NoReturn:
+        raise error_type(f"{path}: {message}")
+
+    def validate_relative_path(value: object, path: str) -> str:
+        try:
+            return _validate_path(value, path)
+        except SpecificationValidationError as error:
+            raise error_type(str(error)) from error
+
+    acquisition_mapping = _require_exact_fields(
+        acquisition,
+        {"files"},
+        field_path,
+    )
+    files = acquisition_mapping["files"]
+    if not isinstance(files, list) or not files:
+        fail(f"{field_path}.files", "must be a nonempty list")
+
+    seen_paths: set[str] = set()
+    for index, file_entry in enumerate(files):
+        entry_path = f"{field_path}.files[{index}]"
+        entry = _require_exact_fields(file_entry, {"path", "urls"}, entry_path)
+
+        path = validate_relative_path(entry["path"], f"{entry_path}.path")
+        if path in seen_paths:
+            fail(f"{entry_path}.path", "duplicates a previous acquisition path")
+        seen_paths.add(path)
+
+        if path not in declared_source_paths:
+            fail(
+                f"{entry_path}.path",
+                "must match a path declared by the source specification",
+            )
+
+        urls = entry["urls"]
+        if not isinstance(urls, list) or not urls:
+            fail(f"{entry_path}.urls", "must be a nonempty list")
+        for url_index, url in enumerate(urls):
+            url_path = f"{entry_path}.urls[{url_index}]"
+            if not isinstance(url, str) or not url:
+                fail(url_path, "must be a nonempty HTTP(S) URL")
+            if any(character.isspace() or ord(character) < 32 for character in url):
+                fail(url_path, "must not contain whitespace or control characters")
+
+            try:
+                parsed = urlsplit(url)
+                hostname = parsed.hostname
+                parsed.port
+            except ValueError as error:
+                raise error_type(f"{url_path}: must be a valid HTTP(S) URL") from error
+
+            if (
+                parsed.scheme.lower() not in ("http", "https")
+                or not parsed.netloc
+                or not hostname
+            ):
+                fail(url_path, "must be an absolute HTTP(S) URL")
+            if parsed.username is not None or parsed.password is not None:
+                fail(url_path, "must not contain embedded credentials")
+
+
+def _validate_index_inputs(
+    inputs: object,
+    artifact_field: str = "artifact_id",
+) -> None:
+    if not isinstance(inputs, list) or not inputs:
+        _fail("$.inputs", "must be a nonempty list")
+
+    seen_names: set[str] = set()
+    for index, input_entry in enumerate(inputs):
+        field_path = f"$.inputs[{index}]"
+        entry = _require_exact_fields(
+            input_entry,
+            {"name", artifact_field},
+            field_path,
+        )
+
+        name = entry["name"]
+        if not isinstance(name, str) or not name:
+            _fail(f"{field_path}.name", "must be a nonempty string")
+        if name in seen_names:
+            _fail(f"{field_path}.name", "duplicates a previous input name")
+        seen_names.add(name)
+
+        input_value = entry[artifact_field]
+        if artifact_field == "artifact_id":
+            if not isinstance(input_value, str) or not _ARTIFACT_ID_PATTERN.fullmatch(
+                input_value
+            ):
+                _fail(
+                    f"{field_path}.{artifact_field}",
+                    "must be sha256: followed by 64 lowercase hexadecimal characters",
+                )
+        elif not isinstance(input_value, str) or not input_value:
+            _fail(
+                f"{field_path}.{artifact_field}",
+                "must be a nonempty string",
+            )
 
 
 def validate_source_specification(specification: object) -> None:
@@ -178,52 +308,6 @@ def validate_source_specification(specification: object) -> None:
     _validate_metadata(top_level, "source")
     _validate_source_files(top_level["files"])
     _validate_outputs(top_level["outputs"])
-
-
-def _validate_index_inputs(inputs: object) -> None:
-    if not isinstance(inputs, list) or not inputs:
-        _fail("$.inputs", "must be a nonempty list")
-
-    seen_names: set[str] = set()
-    for index, input_entry in enumerate(inputs):
-        field_path = f"$.inputs[{index}]"
-        entry = _require_exact_fields(
-            input_entry,
-            {"name", "artifact_id"},
-            field_path,
-        )
-
-        name = entry["name"]
-        if not isinstance(name, str) or not name:
-            _fail(f"{field_path}.name", "must be a nonempty string")
-        if name in seen_names:
-            _fail(f"{field_path}.name", "duplicates a previous input name")
-        seen_names.add(name)
-
-        input_artifact_id = entry["artifact_id"]
-        if not isinstance(input_artifact_id, str) or not _ARTIFACT_ID_PATTERN.fullmatch(
-            input_artifact_id
-        ):
-            _fail(
-                f"{field_path}.artifact_id",
-                "must be sha256: followed by 64 lowercase hexadecimal characters",
-            )
-
-
-def _validate_builder(value: object) -> None:
-    builder = _require_exact_fields(
-        value,
-        {"name", "version", "parameters"},
-        "$.builder",
-    )
-
-    for field in ("name", "version"):
-        field_value = builder[field]
-        if not isinstance(field_value, str) or not field_value:
-            _fail(f"$.builder.{field}", "must be a nonempty string")
-
-    if not isinstance(builder["parameters"], dict):
-        _fail("$.builder.parameters", "must be an object")
 
 
 def validate_index_specification(specification: object) -> None:
@@ -253,8 +337,5 @@ def validate_index_specification(specification: object) -> None:
     _validate_metadata(top_level, "index")
     _validate_index_inputs(top_level["inputs"])
     _validate_builder(top_level["builder"])
-
-    if "constraints" in top_level and not isinstance(top_level["constraints"], dict):
-        _fail("$.constraints", "must be an object")
-
+    _validate_constraints(top_level)
     _validate_outputs(top_level["outputs"])

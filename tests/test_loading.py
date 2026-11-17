@@ -6,7 +6,12 @@ import pytest
 import yaml
 
 from dbmgr.identity import artifact_id
-from dbmgr.loading import LockfileLoadError, load_lockfile
+from dbmgr.loading import (
+    DefinitionLoadError,
+    LockfileLoadError,
+    load_definition,
+    load_lockfile,
+)
 
 
 def source_specification() -> dict[str, Any]:
@@ -53,6 +58,29 @@ def valid_lockfile() -> dict[str, Any]:
         },
         "requirements": {
             "example-source": {"acceptable": [source_id]},
+        },
+    }
+
+
+def source_definition() -> dict[str, Any]:
+    return source_specification()
+
+
+def index_definition() -> dict[str, Any]:
+    return {
+        "schema_version": 1,
+        "kind": "index",
+        "name": "example-index",
+        "release": "1.8.0",
+        "inputs": [{"name": "source", "artifact": "example-source"}],
+        "builder": {
+            "name": "tool-x",
+            "version": "2.4",
+            "parameters": {"mode": "sensitive"},
+        },
+        "outputs": {
+            "tool_path": {"path": "data/index", "type": "prefix"},
+            "required": [{"path": "data/index.data", "type": "file"}],
         },
     }
 
@@ -203,3 +231,89 @@ def test_loading_does_not_access_the_network(
     monkeypatch.setattr("urllib.request.urlopen", fail_if_network_is_used)
 
     assert load_lockfile(path) == lockfile
+
+
+def test_loads_valid_yaml_source_definition(tmp_path: Path) -> None:
+    path = tmp_path / "source.yaml"
+    definition = source_definition()
+    path.write_text(yaml.safe_dump(definition), encoding="utf-8")
+
+    assert load_definition(path) == definition
+
+
+def test_loads_valid_json_index_definition(tmp_path: Path) -> None:
+    path = tmp_path / "index.json"
+    definition = index_definition()
+    path.write_text(json.dumps(definition), encoding="utf-8")
+
+    assert load_definition(path) == definition
+
+
+def test_rejects_nested_duplicate_definition_yaml_keys(tmp_path: Path) -> None:
+    path = tmp_path / "duplicate-definition.yaml"
+    path.write_text(
+        "schema_version: 1\n"
+        "kind: source\n"
+        "name: example\n"
+        "release: '1.0'\n"
+        "files:\n"
+        "  - path: data/file\n"
+        "    sha256: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n"
+        "    checksum_origin: upstream\n"
+        "outputs:\n"
+        "  tool_path:\n"
+        "    path: data\n"
+        "    type: directory\n"
+        "  required:\n"
+        "    - path: data/file\n"
+        "      type: file\n"
+        "acquisition:\n"
+        "  files:\n"
+        "    - path: data/file\n"
+        "      urls: [https://example.org/file]\n"
+        "      urls: [https://mirror.example.org/file]\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(
+        DefinitionLoadError,
+        match=r"duplicate-definition\.yaml.*duplicate mapping key",
+    ):
+        load_definition(path)
+
+
+@pytest.mark.parametrize(
+    ("filename", "contents", "expected_location"),
+    [
+        ("bad-definition.yaml", "kind: [\n", r"line 2, column"),
+        ("bad-definition.json", '{"kind": }', r"line 1, column"),
+    ],
+)
+def test_reports_malformed_definition_with_filename_and_location(
+    tmp_path: Path,
+    filename: str,
+    contents: str,
+    expected_location: str,
+) -> None:
+    path = tmp_path / filename
+    path.write_text(contents, encoding="utf-8")
+
+    with pytest.raises(DefinitionLoadError, match=expected_location) as error:
+        load_definition(path)
+
+    assert str(path) in str(error.value)
+
+
+def test_definition_validation_error_includes_filename_and_field_path(
+    tmp_path: Path,
+) -> None:
+    definition = source_definition()
+    definition["release"] = ""
+    path = tmp_path / "invalid-definition.json"
+    path.write_text(json.dumps(definition), encoding="utf-8")
+
+    with pytest.raises(
+        DefinitionLoadError,
+        match=r"invalid-definition\.json: \$\.release: must be a nonempty string",
+    ):
+        load_definition(path)
