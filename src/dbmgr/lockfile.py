@@ -75,7 +75,7 @@ def _validate_url(value: object, field_path: str) -> None:
         parsed = urlsplit(value)
         hostname = parsed.hostname
         # Accessing port also validates malformed port syntax.
-        parsed.port
+        _port = parsed.port
     except ValueError:
         _fail(field_path, "must be a valid HTTP(S) URL")
 
@@ -215,7 +215,7 @@ def _reject_input_cycles(
         specification = specifications[artifact]
         if specification.get("kind") == "index":
             inputs = cast(list[dict[str, object]], specification["inputs"])
-            for input_index, input_entry in enumerate(inputs):
+            for input_entry in inputs:
                 input_id = cast(str, input_entry["artifact_id"])
                 if input_id not in specifications:
                     # Missing references are reported before cycle detection.
