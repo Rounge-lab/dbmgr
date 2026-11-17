@@ -193,4 +193,3 @@ def test_checksum_origin_is_part_of_artifact_identity() -> None:
     validate_source_specification(local)
 
     assert artifact_id(upstream) != artifact_id(local)
-```
