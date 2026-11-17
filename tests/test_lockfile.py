@@ -1,4 +1,5 @@
 from copy import deepcopy
+import re
 from typing import Any
 
 import pytest
@@ -93,10 +94,9 @@ def test_acquisition_metadata_does_not_affect_artifact_id() -> None:
     ("mutate", "message"),
     [
         (
-            lambda lock: (
-                lock["artifacts"][next(iter(lock["artifacts"]))]["acquisition"]["extra"]
-                == "unexpected"
-            ),
+            lambda lock: lock["artifacts"][next(iter(lock["artifacts"]))][
+                "acquisition"
+            ].update({"extra": "unexpected"}),
             "unknown field",
         ),
         (
@@ -126,14 +126,16 @@ def test_acquisition_metadata_does_not_affect_artifact_id() -> None:
         (
             lambda lock: lock["artifacts"][next(iter(lock["artifacts"]))][
                 "acquisition"
-            ]["files"][0].update({"urls": ["https://user:password@example.org/file"]}),
+            ]["files"][0].update(
+                {"urls": ["https://user:password@example.org/file"]}
+            ),
             "embedded credentials",
         ),
         (
             lambda lock: lock["artifacts"][next(iter(lock["artifacts"]))][
                 "acquisition"
             ]["files"][0].update({"urls": ["file:///tmp/data"]}),
-            "absolute HTTP(S) URL",
+            r"absolute HTTP\(S\) URL",
         ),
     ],
 )
@@ -226,12 +228,23 @@ def test_rejects_missing_acceptable_artifact() -> None:
         validate_lockfile(lockfile)
 
 
-def test_rejects_input_cycles() -> None:
+def test_rejects_input_cycles(monkeypatch: pytest.MonkeyPatch) -> None:
     first_id = "sha256:" + "1" * 64
     second_id = "sha256:" + "2" * 64
 
     first = index_specification(second_id)
+    first["name"] = "first-index"
     second = index_specification(first_id)
+    second["name"] = "second-index"
+
+    ids_by_name = {
+        "first-index": first_id,
+        "second-index": second_id,
+    }
+    monkeypatch.setattr(
+        "dbmgr.lockfile.artifact_id",
+        lambda specification: ids_by_name[specification["name"]],
+    )
 
     lockfile = {
         "schema_version": 1,
@@ -241,19 +254,6 @@ def test_rejects_input_cycles() -> None:
         },
         "requirements": {"first": {"acceptable": [first_id]}},
     }
-
-    # The fixture IDs must identify the specifications before graph validation.
-    first_id = artifact_id(first)
-    second["inputs"][0]["artifact_id"] = first_id
-    second_id = artifact_id(second)
-    first["inputs"][0]["artifact_id"] = second_id
-    first_id = artifact_id(first)
-
-    lockfile["artifacts"] = {
-        first_id: {"specification": first},
-        second_id: {"specification": second},
-    }
-    lockfile["requirements"] = {"first": {"acceptable": [first_id]}}
 
     with pytest.raises(LockfileValidationError, match="input cycle detected"):
         validate_lockfile(lockfile)
