@@ -1,0 +1,10 @@
+lint-cmd: "pixi run lint"
+auto-lint: true
+test-cmd: "pixi run test"
+
+architect: true
+dry-run: false
+attribute-author: true
+
+read:
+  .aider.context.md
