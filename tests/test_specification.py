@@ -1,4 +1,5 @@
 from copy import deepcopy
+import re
 from typing import Any
 
 import pytest
@@ -95,7 +96,7 @@ def test_accepts_both_checksum_origins(checksum_origin: str) -> None:
             "$.outputs.unknown",
         ),
         (
-            lambda spec: spec["outputs"]["tool_path"].update({"type": "prefix"}),
+            lambda spec: spec["outputs"]["tool_path"].update({"type": "unknown"}),
             "$.outputs.tool_path.type",
         ),
         (
@@ -113,7 +114,7 @@ def test_rejects_invalid_specifications(mutate, field_path: str) -> None:
     mutate(specification)
 
     with pytest.raises(
-        SpecificationValidationError, match=field_path.replace("$", r"\$")
+        SpecificationValidationError, match=re.escape(field_path)
     ):
         validate_source_specification(specification)
 
