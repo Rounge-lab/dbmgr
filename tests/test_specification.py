@@ -1,4 +1,5 @@
 from copy import deepcopy
+from typing import Any
 
 import pytest
 
@@ -9,7 +10,9 @@ from dbmgr.specification import (
 )
 
 
-def valid_source_specification(checksum_origin: str = "upstream") -> dict[str, object]:
+def valid_source_specification(
+    checksum_origin: str = "upstream",
+) -> dict[str, Any]:
     return {
         "schema_version": 1,
         "kind": "source",

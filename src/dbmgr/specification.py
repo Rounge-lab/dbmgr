@@ -2,6 +2,7 @@
 
 import re
 from collections.abc import Mapping
+from typing import NoReturn, cast
 
 from dbmgr.identity import canonical_specification_bytes
 
@@ -14,7 +15,7 @@ _SHA256_PATTERN = re.compile(r"[0-9a-f]{64}\Z")
 _WINDOWS_DRIVE_PATTERN = re.compile(r"[A-Za-z]:")
 
 
-def _fail(field_path: str, message: str) -> None:
+def _fail(field_path: str, message: str) -> NoReturn:
     raise SpecificationValidationError(f"{field_path}: {message}")
 
 
@@ -26,13 +27,14 @@ def _require_exact_fields(
     if not isinstance(value, dict):
         _fail(field_path, "must be an object")
 
-    actual_fields = set(value)
+    mapping = cast(dict[str, object], value)
+    actual_fields = set(mapping)
     for field in sorted(actual_fields - expected_fields):
         _fail(f"{field_path}.{field}", "unknown field")
     for field in sorted(expected_fields - actual_fields):
         _fail(f"{field_path}.{field}", "missing required field")
 
-    return value
+    return mapping
 
 
 def _validate_path(value: object, field_path: str) -> None:
