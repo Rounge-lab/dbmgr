@@ -97,18 +97,16 @@ def test_rejects_nested_duplicate_json_keys(tmp_path: Path) -> None:
         encoding="utf-8",
     )
 
-    with pytest.raises(LockfileLoadError, match=r"duplicate\.json.*duplicate mapping key"):
+    with pytest.raises(
+        LockfileLoadError, match=r"duplicate\.json.*duplicate mapping key"
+    ):
         load_lockfile(path)
 
 
 def test_rejects_non_string_yaml_mapping_keys(tmp_path: Path) -> None:
     path = tmp_path / "non-string-key.yaml"
     path.write_text(
-        "schema_version: 1\n"
-        "artifacts: {}\n"
-        "requirements:\n"
-        "  7:\n"
-        "    acceptable: []\n",
+        "schema_version: 1\nartifacts: {}\nrequirements:\n  7:\n    acceptable: []\n",
         encoding="utf-8",
     )
 
