@@ -183,6 +183,72 @@ def _validate_canonical_domain(specification: object) -> None:
         raise SpecificationValidationError(f"$: {error}") from error
 
 
+def _require_acquisition_fields(
+    value: object,
+    expected_fields: set[str],
+    field_path: str,
+    error_type: type[ValueError],
+) -> Mapping[str, object]:
+    try:
+        return _require_exact_fields(value, expected_fields, field_path)
+    except SpecificationValidationError as error:
+        raise error_type(str(error)) from error
+
+
+def _validate_acquisition_path(
+    value: object,
+    field_path: str,
+    error_type: type[ValueError],
+) -> str:
+    try:
+        return _validate_path(value, field_path)
+    except SpecificationValidationError as error:
+        raise error_type(str(error)) from error
+
+
+def _validate_acquisition_url(
+    url: object,
+    field_path: str,
+    error_type: type[ValueError],
+) -> None:
+    def fail(message: str) -> NoReturn:
+        raise error_type(f"{field_path}: {message}")
+
+    if not isinstance(url, str) or not url:
+        fail("must be a nonempty HTTP(S) URL")
+    if any(character.isspace() or ord(character) < 32 for character in url):
+        fail("must not contain whitespace or control characters")
+
+    try:
+        parsed = urlsplit(url)
+        hostname = parsed.hostname
+        port = parsed.port
+    except ValueError as error:
+        raise error_type(f"{field_path}: must be a valid HTTP(S) URL") from error
+
+    if (
+        parsed.scheme.lower() not in ("http", "https")
+        or not parsed.netloc
+        or not hostname
+        or (port is not None and not 0 <= port <= 65535)
+    ):
+        fail("must be an absolute HTTP(S) URL")
+    if parsed.username is not None or parsed.password is not None:
+        fail("must not contain embedded credentials")
+
+
+def _validate_acquisition_urls(
+    urls: object,
+    field_path: str,
+    error_type: type[ValueError],
+) -> None:
+    if not isinstance(urls, list) or not urls:
+        raise error_type(f"{field_path}: must be a nonempty list")
+
+    for url_index, url in enumerate(urls):
+        _validate_acquisition_url(url, f"{field_path}[{url_index}]", error_type)
+
+
 def validate_acquisition(
     acquisition: object,
     field_path: str,
@@ -191,65 +257,43 @@ def validate_acquisition(
 ) -> None:
     """Validate source acquisition metadata using the requested error type."""
 
-    def fail(path: str, message: str) -> NoReturn:
-        raise error_type(f"{path}: {message}")
-
-    def validate_relative_path(value: object, path: str) -> str:
-        try:
-            return _validate_path(value, path)
-        except SpecificationValidationError as error:
-            raise error_type(str(error)) from error
-
-    acquisition_mapping = _require_exact_fields(
+    acquisition_mapping = _require_acquisition_fields(
         acquisition,
         {"files"},
         field_path,
+        error_type,
     )
     files = acquisition_mapping["files"]
+    files_path = f"{field_path}.files"
     if not isinstance(files, list) or not files:
-        fail(f"{field_path}.files", "must be a nonempty list")
+        raise error_type(f"{files_path}: must be a nonempty list")
 
     seen_paths: set[str] = set()
     for index, file_entry in enumerate(files):
-        entry_path = f"{field_path}.files[{index}]"
-        entry = _require_exact_fields(file_entry, {"path", "urls"}, entry_path)
+        entry_path = f"{files_path}[{index}]"
+        entry = _require_acquisition_fields(
+            file_entry,
+            {"path", "urls"},
+            entry_path,
+            error_type,
+        )
 
-        path = validate_relative_path(entry["path"], f"{entry_path}.path")
+        path_field = f"{entry_path}.path"
+        path = _validate_acquisition_path(entry["path"], path_field, error_type)
         if path in seen_paths:
-            fail(f"{entry_path}.path", "duplicates a previous acquisition path")
+            raise error_type(f"{path_field}: duplicates a previous acquisition path")
         seen_paths.add(path)
 
         if path not in declared_source_paths:
-            fail(
-                f"{entry_path}.path",
-                "must match a path declared by the source specification",
+            raise error_type(
+                f"{path_field}: must match a path declared by the source specification"
             )
 
-        urls = entry["urls"]
-        if not isinstance(urls, list) or not urls:
-            fail(f"{entry_path}.urls", "must be a nonempty list")
-        for url_index, url in enumerate(urls):
-            url_path = f"{entry_path}.urls[{url_index}]"
-            if not isinstance(url, str) or not url:
-                fail(url_path, "must be a nonempty HTTP(S) URL")
-            if any(character.isspace() or ord(character) < 32 for character in url):
-                fail(url_path, "must not contain whitespace or control characters")
-
-            try:
-                parsed = urlsplit(url)
-                hostname = parsed.hostname
-                parsed.port
-            except ValueError as error:
-                raise error_type(f"{url_path}: must be a valid HTTP(S) URL") from error
-
-            if (
-                parsed.scheme.lower() not in ("http", "https")
-                or not parsed.netloc
-                or not hostname
-            ):
-                fail(url_path, "must be an absolute HTTP(S) URL")
-            if parsed.username is not None or parsed.password is not None:
-                fail(url_path, "must not contain embedded credentials")
+        _validate_acquisition_urls(
+            entry["urls"],
+            f"{entry_path}.urls",
+            error_type,
+        )
 
 
 def _validate_index_inputs(
