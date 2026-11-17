@@ -5,7 +5,7 @@ from collections.abc import Mapping
 from typing import NoReturn, cast
 from urllib.parse import urlsplit
 
-from dbmgr.identity import artifact_id
+from dbmgr.identity import artifact_id, canonical_specification_bytes
 from dbmgr.specification import (
     SpecificationValidationError,
     validate_index_specification,
@@ -231,9 +231,15 @@ def _reject_input_cycles(
 def validate_lockfile(lockfile: object) -> None:
     """Validate an in-memory lockfile without loading or modifying it.
 
-    This checks artifact specifications and IDs, strict acquisition metadata,
-    requirement candidates, input references, and cycles in the input graph.
+    This checks the canonical JSON value domain, artifact specifications and
+    IDs, strict acquisition metadata, requirement candidates, input references,
+    and cycles in the input graph.
     """
+
+    try:
+        canonical_specification_bytes(lockfile)
+    except (TypeError, ValueError) as error:
+        raise LockfileValidationError(f"$: {error}") from error
 
     top_level = _require_fields(
         lockfile,

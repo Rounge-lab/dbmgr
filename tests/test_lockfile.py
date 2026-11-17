@@ -269,6 +269,29 @@ def test_rejects_duplicate_acceptable_ids() -> None:
         validate_lockfile(lockfile)
 
 
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda lock: lock.update({1: "non-string key"}),
+        lambda lock: lock["requirements"].update({"\ud800": {"acceptable": []}}),
+        lambda lock: lock.update({"extra": 1.5}),
+        lambda lock: lock.update({"cycle": lock}),
+    ],
+    ids=[
+        "non-string-mapping-key",
+        "invalid-unicode-outside-specification",
+        "float-outside-specification",
+        "cyclic-container",
+    ],
+)
+def test_rejects_malformed_canonical_lockfile_values(mutate) -> None:
+    lockfile = lockfile_with_source()
+    mutate(lockfile)
+
+    with pytest.raises(LockfileValidationError):
+        validate_lockfile(lockfile)
+
+
 def test_does_not_modify_lockfile() -> None:
     lockfile = lockfile_with_source()
     original = deepcopy(lockfile)
