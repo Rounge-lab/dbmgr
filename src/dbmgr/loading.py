@@ -1,0 +1,140 @@
+"""Load and validate artifact lockfiles from YAML or JSON.
+
+YAML scalar interpretation follows PyYAML's safe loader. Quote version-like
+strings such as ``"1.8.0"`` to ensure they are interpreted as strings.
+"""
+
+import json
+from pathlib import Path
+from typing import cast
+
+import yaml
+from yaml.constructor import ConstructorError
+from yaml.nodes import MappingNode
+
+from dbmgr.lockfile import LockfileValidationError, validate_lockfile
+
+
+class LockfileLoadError(ValueError):
+    """Raised when a lockfile cannot be parsed or fails schema validation."""
+
+
+class _DuplicateJSONKeyError(ValueError):
+    """Raised by the JSON object-pairs hook when a mapping key repeats."""
+
+
+class _UniqueKeySafeLoader(yaml.SafeLoader):
+    """Safe YAML loader that rejects duplicate, non-string, and merge keys."""
+
+    def construct_mapping(
+        self,
+        node: MappingNode,
+        deep: bool = False,
+    ) -> dict[str, object]:
+        if not isinstance(node, MappingNode):
+            raise ConstructorError(
+                None,
+                None,
+                "expected a mapping node",
+                node.start_mark,
+            )
+
+        mapping: dict[str, object] = {}
+        for key_node, value_node in node.value:
+            if key_node.tag == "tag:yaml.org,2002:merge":
+                raise ConstructorError(
+                    None,
+                    None,
+                    "YAML merge keys are not supported",
+                    key_node.start_mark,
+                )
+
+            key = self.construct_object(key_node, deep=deep)
+            if not isinstance(key, str):
+                raise ConstructorError(
+                    None,
+                    None,
+                    "mapping keys must be strings",
+                    key_node.start_mark,
+                )
+            if key in mapping:
+                raise ConstructorError(
+                    None,
+                    None,
+                    f"duplicate mapping key {key!r}",
+                    key_node.start_mark,
+                )
+
+            mapping[key] = self.construct_object(value_node, deep=deep)
+
+        return mapping
+
+
+def _reject_duplicate_json_keys(
+    pairs: list[tuple[str, object]],
+) -> dict[str, object]:
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            raise _DuplicateJSONKeyError(f"duplicate mapping key {key!r}")
+        result[key] = value
+    return result
+
+
+def _parser_location(error: Exception) -> str:
+    """Return a one-based parser location where the parser provides one."""
+
+    if isinstance(error, json.JSONDecodeError):
+        return f"line {error.lineno}, column {error.colno}"
+
+    problem_mark = getattr(error, "problem_mark", None)
+    if problem_mark is not None:
+        return f"line {problem_mark.line + 1}, column {problem_mark.column + 1}"
+
+    return ""
+
+
+def load_lockfile(path: str | Path) -> dict[str, object]:
+    """Read, parse, and validate a YAML or JSON lockfile.
+
+    File extensions are selected case-insensitively: ``.yaml`` and ``.yml``
+    use PyYAML's safe loader, while ``.json`` uses the standard JSON parser.
+    Acquisition metadata is validated as part of the lockfile but remains
+    separate from artifact identity.
+
+    Filesystem ``OSError`` exceptions are allowed to propagate.
+    """
+
+    filename = Path(path)
+    extension = filename.suffix.lower()
+    if extension not in {".yaml", ".yml", ".json"}:
+        raise LockfileLoadError(
+            f"{filename}: unsupported lockfile extension {filename.suffix!r}; "
+            "expected .yaml, .yml, or .json"
+        )
+
+    try:
+        text = filename.read_bytes().decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise LockfileLoadError(f"{filename}: input is not valid UTF-8") from error
+
+    try:
+        if extension == ".json":
+            parsed: object = json.loads(
+                text,
+                object_pairs_hook=_reject_duplicate_json_keys,
+            )
+        else:
+            with _UniqueKeySafeLoader(text) as loader:
+                parsed = loader.get_single_data()
+    except (json.JSONDecodeError, _DuplicateJSONKeyError, yaml.YAMLError) as error:
+        location = _parser_location(error)
+        location_suffix = f" ({location})" if location else ""
+        raise LockfileLoadError(f"{filename}{location_suffix}: {error}") from error
+
+    try:
+        validate_lockfile(parsed)
+    except LockfileValidationError as error:
+        raise LockfileLoadError(f"{filename}: {error}") from error
+
+    return cast(dict[str, object], parsed)
