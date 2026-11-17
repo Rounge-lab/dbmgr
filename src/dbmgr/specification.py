@@ -37,7 +37,7 @@ def _require_exact_fields(
     return mapping
 
 
-def _validate_path(value: object, field_path: str) -> None:
+def _validate_path(value: object, field_path: str) -> str:
     if not isinstance(value, str) or not value:
         _fail(field_path, "must be a nonempty relative POSIX path")
 
@@ -56,19 +56,23 @@ def _validate_path(value: object, field_path: str) -> None:
     if any(component in (".", "..") for component in components):
         _fail(field_path, "must not contain '.' or '..' path components")
 
+    return value
+
 
 def _validate_path_declaration(
     value: object,
     field_path: str,
     allowed_types: set[str],
-) -> None:
+) -> str:
     declaration = _require_exact_fields(value, {"path", "type"}, field_path)
-    _validate_path(declaration["path"], f"{field_path}.path")
+    path = _validate_path(declaration["path"], f"{field_path}.path")
 
     declaration_type = declaration["type"]
     if not isinstance(declaration_type, str) or declaration_type not in allowed_types:
         allowed = ", ".join(sorted(allowed_types))
         _fail(f"{field_path}.type", f"must be one of: {allowed}")
+
+    return path
 
 
 def _validate_source_metadata(top_level: Mapping[str, object]) -> None:
@@ -99,8 +103,7 @@ def _validate_source_files(files: object) -> None:
             field_path,
         )
 
-        file_path = entry["path"]
-        _validate_path(file_path, f"{field_path}.path")
+        file_path = _validate_path(entry["path"], f"{field_path}.path")
         if file_path in seen_file_paths:
             _fail(f"{field_path}.path", "duplicates a previous file path")
         seen_file_paths.add(file_path)
@@ -135,8 +138,11 @@ def _validate_outputs(value: object) -> None:
     seen_required_paths: set[str] = set()
     for index, declaration in enumerate(required):
         field_path = f"$.outputs.required[{index}]"
-        _validate_path_declaration(declaration, field_path, {"file", "directory"})
-        required_path = declaration["path"]
+        required_path = _validate_path_declaration(
+            declaration,
+            field_path,
+            {"file", "directory"},
+        )
         if required_path in seen_required_paths:
             _fail(f"{field_path}.path", "duplicates a previous required path")
         seen_required_paths.add(required_path)
