@@ -1,7 +1,7 @@
-"""Validation for source artifact specifications."""
+"""Validation for source and index artifact specifications."""
 
 import re
-from collections.abc import Mapping
+from collections.abc import AbstractSet, Mapping
 from typing import NoReturn, cast
 
 from dbmgr.identity import canonical_specification_bytes
@@ -12,6 +12,7 @@ class SpecificationValidationError(ValueError):
 
 
 _SHA256_PATTERN = re.compile(r"[0-9a-f]{64}\Z")
+_ARTIFACT_ID_PATTERN = re.compile(r"sha256:[0-9a-f]{64}\Z")
 _WINDOWS_DRIVE_PATTERN = re.compile(r"[A-Za-z]:")
 
 
@@ -23,13 +24,15 @@ def _require_exact_fields(
     value: object,
     expected_fields: set[str],
     field_path: str,
+    allowed_fields: AbstractSet[str] = frozenset(),
 ) -> Mapping[str, object]:
     if not isinstance(value, dict):
         _fail(field_path, "must be an object")
 
     mapping = cast(dict[str, object], value)
     actual_fields = set(mapping)
-    for field in sorted(actual_fields - expected_fields):
+    permitted_fields = expected_fields | set(allowed_fields)
+    for field in sorted(actual_fields - permitted_fields):
         _fail(f"{field_path}.{field}", "unknown field")
     for field in sorted(expected_fields - actual_fields):
         _fail(f"{field_path}.{field}", "missing required field")
@@ -75,14 +78,17 @@ def _validate_path_declaration(
     return path
 
 
-def _validate_source_metadata(top_level: Mapping[str, object]) -> None:
+def _validate_metadata(
+    top_level: Mapping[str, object],
+    expected_kind: str,
+) -> None:
     schema_version = top_level["schema_version"]
     if type(schema_version) is not int or schema_version != 1:
         _fail("$.schema_version", "must be the integer 1")
 
     kind = top_level["kind"]
-    if kind != "source" or not isinstance(kind, str):
-        _fail("$.kind", 'must be "source"')
+    if not isinstance(kind, str) or kind != expected_kind:
+        _fail(f"$.kind", f'must be "{expected_kind}"')
 
     for field in ("name", "release"):
         value = top_level[field]
@@ -148,6 +154,13 @@ def _validate_outputs(value: object) -> None:
         seen_required_paths.add(required_path)
 
 
+def _validate_canonical_domain(specification: object) -> None:
+    try:
+        canonical_specification_bytes(specification)
+    except (TypeError, ValueError) as error:
+        raise SpecificationValidationError(f"$: {error}") from error
+
+
 def validate_source_specification(specification: object) -> None:
     """Validate a source artifact specification without modifying it.
 
@@ -155,16 +168,94 @@ def validate_source_specification(specification: object) -> None:
     not access the filesystem or validate acquisition metadata.
     """
 
-    try:
-        canonical_specification_bytes(specification)
-    except (TypeError, ValueError) as error:
-        raise SpecificationValidationError(f"$: {error}") from error
+    _validate_canonical_domain(specification)
 
     top_level = _require_exact_fields(
         specification,
         {"schema_version", "kind", "name", "release", "files", "outputs"},
         "$",
     )
-    _validate_source_metadata(top_level)
+    _validate_metadata(top_level, "source")
     _validate_source_files(top_level["files"])
+    _validate_outputs(top_level["outputs"])
+
+
+def _validate_index_inputs(inputs: object) -> None:
+    if not isinstance(inputs, list) or not inputs:
+        _fail("$.inputs", "must be a nonempty list")
+
+    seen_names: set[str] = set()
+    for index, input_entry in enumerate(inputs):
+        field_path = f"$.inputs[{index}]"
+        entry = _require_exact_fields(
+            input_entry,
+            {"name", "artifact_id"},
+            field_path,
+        )
+
+        name = entry["name"]
+        if not isinstance(name, str) or not name:
+            _fail(f"{field_path}.name", "must be a nonempty string")
+        if name in seen_names:
+            _fail(f"{field_path}.name", "duplicates a previous input name")
+        seen_names.add(name)
+
+        input_artifact_id = entry["artifact_id"]
+        if (
+            not isinstance(input_artifact_id, str)
+            or not _ARTIFACT_ID_PATTERN.fullmatch(input_artifact_id)
+        ):
+            _fail(
+                f"{field_path}.artifact_id",
+                "must be sha256: followed by 64 lowercase hexadecimal characters",
+            )
+
+
+def _validate_builder(value: object) -> None:
+    builder = _require_exact_fields(
+        value,
+        {"name", "version", "parameters"},
+        "$.builder",
+    )
+
+    for field in ("name", "version"):
+        field_value = builder[field]
+        if not isinstance(field_value, str) or not field_value:
+            _fail(f"$.builder.{field}", "must be a nonempty string")
+
+    if not isinstance(builder["parameters"], dict):
+        _fail("$.builder.parameters", "must be an object")
+
+
+def validate_index_specification(specification: object) -> None:
+    """Validate an index artifact specification without modifying it.
+
+    This validates the index schema and canonical JSON value domain. It does
+    not access the filesystem, resolve input artifacts, or interpret
+    constraints.
+    """
+
+    _validate_canonical_domain(specification)
+
+    top_level = _require_exact_fields(
+        specification,
+        {
+            "schema_version",
+            "kind",
+            "name",
+            "release",
+            "inputs",
+            "builder",
+            "outputs",
+        },
+        "$",
+        allowed_fields={"constraints"},
+    )
+    _validate_metadata(top_level, "index")
+    _validate_index_inputs(top_level["inputs"])
+    _validate_builder(top_level["builder"])
+
+    if "constraints" in top_level and not isinstance(top_level["constraints"], dict):
+        _fail("$.constraints", "must be an object")
+
     _validate_outputs(top_level["outputs"])
