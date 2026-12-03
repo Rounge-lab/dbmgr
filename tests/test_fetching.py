@@ -81,7 +81,8 @@ def _read_metadata(stage: Path) -> dict[str, object]:
 
 def _write_metadata(stage: Path, metadata: dict[str, object]) -> None:
     (stage / "stage.json").write_text(
-        json.dumps(metadata, sort_keys=True, ensure_ascii=False, allow_nan=False) + "\n",
+        json.dumps(metadata, sort_keys=True, ensure_ascii=False, allow_nan=False)
+        + "\n",
         encoding="utf-8",
     )
 
@@ -186,7 +187,10 @@ def http_server(monkeypatch: pytest.MonkeyPatch) -> Iterator[ServerState]:
 def test_download_and_record(tmp_path: Path, http_server: ServerState) -> None:
     files = {"data/first": b"first bytes", "data/second": b"second bytes"}
     http_server.responses.update(
-        {"/first": Response(body=files["data/first"]), "/second": Response(body=b"second bytes")}
+        {
+            "/first": Response(body=files["data/first"]),
+            "/second": Response(body=b"second bytes"),
+        }
     )
     stage = _create_source_stage(
         tmp_path.resolve() / "root",
@@ -314,21 +318,17 @@ def test_offline_existing_files(
     assert [entry.status for entry in result.files] == ["existing"]
 
 
-def test_offline_missing_file(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_offline_missing_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     stage = _create_source_stage(tmp_path.resolve() / "root", {"data/source": b"ok"})
     _forbid_network(monkeypatch)
 
-    with pytest.raises(FileError, match="data/source.*offline"):
+    with pytest.raises(FileNotFoundError, match="data/source.*offline"):
         fetch_stage(stage, offline=True)
 
     assert not (stage / "data").exists()
 
 
-def test_missing_acquisition(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_missing_acquisition(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     stage = _create_source_stage(tmp_path.resolve() / "root", {"data/source": b"ok"})
     _forbid_network(monkeypatch)
 
@@ -351,7 +351,11 @@ def test_ordered_mirror_fallback(
     tmp_path: Path, http_server: ServerState, first: Response
 ) -> None:
     http_server.responses.update(
-        {"/first": first, "/second": Response(body=b"correct"), "/third": Response(body=b"correct")}
+        {
+            "/first": first,
+            "/second": Response(body=b"correct"),
+            "/third": Response(body=b"correct"),
+        }
     )
     stage = _create_source_stage(
         tmp_path.resolve() / "root",
@@ -448,7 +452,10 @@ def test_multi_file_failure_and_retry(tmp_path: Path, http_server: ServerState) 
 
 def test_relative_redirect(tmp_path: Path, http_server: ServerState) -> None:
     http_server.responses.update(
-        {"/redirect": Response(status=302, location="/target"), "/target": Response(body=b"ok")}
+        {
+            "/redirect": Response(status=302, location="/target"),
+            "/target": Response(body=b"ok"),
+        }
     )
     stage = _create_source_stage(
         tmp_path.resolve() / "root",
@@ -468,7 +475,9 @@ def test_failed_redirects_are_safe(
     tmp_path: Path, http_server: ServerState, target_kind: str
 ) -> None:
     if target_kind == "credentials":
-        target = http_server.base_url.replace("http://", "http://user:SECRET@") + "/target"
+        target = (
+            http_server.base_url.replace("http://", "http://user:SECRET@") + "/target"
+        )
     elif target_kind == "file":
         target = "file:///SECRET"
     else:
@@ -521,7 +530,9 @@ def test_invalid_stage_before_network(
     elif mutation == "missing-metadata":
         metadata_path.unlink()
     elif mutation == "duplicate-keys":
-        metadata_path.write_text('{"schema_version": 1, "schema_version": 1}', encoding="utf-8")
+        metadata_path.write_text(
+            '{"schema_version": 1, "schema_version": 1}', encoding="utf-8"
+        )
     elif mutation == "outside-staging":
         supplied = root / stage.name
         shutil.copytree(stage, supplied)
@@ -578,7 +589,13 @@ def test_wrong_destination_types_rejected(
 
 @pytest.mark.parametrize(
     "invalid_path",
-    ["/absolute", "data/../escape", "stage.json/file", "manifest.json", "receipt.json/file"],
+    [
+        "/absolute",
+        "data/../escape",
+        "stage.json/file",
+        "manifest.json",
+        "receipt.json/file",
+    ],
 )
 def test_invalid_specification_paths_do_not_write(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, invalid_path: str
@@ -605,9 +622,7 @@ def test_invalid_specification_paths_do_not_write(
     assert _snapshot(renamed) == before
 
 
-def test_index_stage_rejected(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_index_stage_rejected(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     source = _source_specification({"data/source": b"source"})
     source_id = artifact_id(source)
     index: dict[str, object] = {
@@ -684,11 +699,12 @@ def test_output_symlinks_rejected(
 def test_fifo_rejected_without_opening(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    if not hasattr(os, "mkfifo"):
+    mkfifo = getattr(os, "mkfifo", None)
+    if mkfifo is None:
         pytest.skip("FIFO creation is unavailable")
     stage = _create_source_stage(tmp_path.resolve() / "root", {"data/source": b"ok"})
     try:
-        os.mkfifo(stage / "unrelated-fifo")
+        mkfifo(stage / "unrelated-fifo")
     except (NotImplementedError, OSError) as error:
         pytest.skip(f"FIFO creation is unavailable: {error}")
     _forbid_network(monkeypatch)
@@ -729,7 +745,7 @@ class _FailingWriteStream:
     def __init__(self, stream: IO[bytes]) -> None:
         self.stream = stream
 
-    def __enter__(self) -> "_FailingWriteStream":
+    def __enter__(self) -> _FailingWriteStream:
         self.stream.__enter__()
         return self
 
@@ -830,4 +846,3 @@ def test_cleanup_failure_preserves_original_cause(
     assert len(retained) == 1
     retained[0].unlink()
     _assert_no_temporary_files(stage)
-```‌`
