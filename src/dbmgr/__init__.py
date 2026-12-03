@@ -1,6 +1,7 @@
 __version__ = "0.0.0"
 
 from dbmgr.resolution import (
+    ResolutionExplanation,
     ResolutionNotFoundError,
     ResolutionResult,
     ResolutionValidationError,
@@ -8,6 +9,7 @@ from dbmgr.resolution import (
 )
 
 __all__ = [
+    "ResolutionExplanation",
     "ResolutionNotFoundError",
     "ResolutionResult",
     "ResolutionValidationError",

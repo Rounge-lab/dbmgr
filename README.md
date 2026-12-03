@@ -6,7 +6,7 @@ staged outputs, publishes managed artifacts, and resolves managed artifacts.
 
 ## CLI
 
-The current CLI supports eight offline operations:
+The current CLI supports nine offline operations:
 
 ```bash
 dbmgr validate-definition databases/example-source.yaml
@@ -17,6 +17,8 @@ dbmgr verify-stage --stage "$STAGE"
 dbmgr publish --stage "$STAGE"
 dbmgr verify --root /work/dbmgr --artifact "$ARTIFACT_ID" --full
 dbmgr resolve --lock databases.lock.yaml --requirement source \
+  --root /shared/dbmgr --root /work/dbmgr
+dbmgr explain --lock databases.lock.yaml --requirement source \
   --root /shared/dbmgr --root /work/dbmgr
 ```
 
@@ -37,6 +39,8 @@ dbmgr publish --stage "$STAGE" --json
 dbmgr verify --root /work/dbmgr --artifact "$ARTIFACT_ID" --full --json
 dbmgr resolve --lock databases.lock.yaml --requirement source \
   --root /shared/dbmgr --json --record run-resolution.json
+dbmgr explain --lock databases.lock.yaml --requirement source \
+  --root /shared/dbmgr --json
 ```
 
 The `artifact-id` command prints the ID by itself by default, making it
@@ -169,6 +173,14 @@ An optional `--record` writes a JSON resolution record. Record files are created
 exclusively; existing files are never overwritten. Resolution is offline and
 does not install or build artifacts. It is not a race-free snapshot.
 
+`explain` performs the same search and reports each rejection encountered before
+the selected result. It stops at the first valid candidate, just like `resolve`.
+If no candidate resolves, it reports all searched locations and exits with code
+`3`. Human-readable failure reports go to stderr. With `--json`, the report
+always goes to stdout and contains `schema_version`, `requirement`, `result`,
+and `rejections`. The result is a resolution record or `null`; each rejection
+contains `artifact_id`, `location`, and `reason`.
+
 The Python API uses the same resolver:
 
 ```python
@@ -182,11 +194,20 @@ result = resolver.resolve("source")
 print(result.path)
 print(result.artifact_id)
 print(result.content_digest)
+
+explanation = resolver.explain("source")
+print(explanation.result)
+for rejection in explanation.rejections:
+    print(rejection.artifact_id, rejection.location, rejection.reason)
 ```
+
+`explain` returns a `ResolutionExplanation` with a `None` result when no
+candidate resolves. Invalid configuration and unknown requirements still raise
+validation errors.
 
 ### Remaining operations
 
-Site catalogs, `explain`, fetching, bundles, preflight, and cleanup are not yet
+Site catalogs, fetching, bundles, preflight, and cleanup are not yet
 implemented.
 
 These commands do not access the network.

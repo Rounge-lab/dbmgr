@@ -161,6 +161,24 @@ def _build_parser() -> argparse.ArgumentParser:
         help="emit machine-readable JSON",
     )
 
+    explain_parser = subparsers.add_parser(
+        "explain",
+        help="explain resolution of a locked requirement",
+    )
+    explain_parser.add_argument("--lock", required=True, help="lockfile YAML or JSON")
+    explain_parser.add_argument("--requirement", required=True, help="requirement name")
+    explain_parser.add_argument(
+        "--root",
+        action="append",
+        required=True,
+        help="managed installation root; may be supplied multiple times",
+    )
+    explain_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="emit machine-readable JSON",
+    )
+
     return parser
 
 
@@ -317,6 +335,48 @@ def _resolve_command(
     return EXIT_SUCCESS
 
 
+def _explain_command(
+    lock: str,
+    requirement: str,
+    roots: list[str],
+    as_json: bool,
+) -> int:
+    explanation = Resolver(lockfile=lock, roots=roots).explain(requirement)
+    result = explanation.result
+    payload: dict[str, object] = {
+        "schema_version": 1,
+        "requirement": explanation.requirement,
+        "result": resolution_record(result) if result is not None else None,
+        "rejections": [
+            {
+                "artifact_id": rejection.artifact_id,
+                "location": str(rejection.location),
+                "reason": rejection.reason,
+            }
+            for rejection in explanation.rejections
+        ],
+    }
+
+    if as_json:
+        print(json.dumps(payload, sort_keys=True, separators=(",", ":")))
+    else:
+        lines = [f"Requirement: {explanation.requirement}"]
+        for rejection in explanation.rejections:
+            lines.append(
+                f"Rejected {rejection.artifact_id} at {rejection.location}: "
+                f"{rejection.reason}"
+            )
+        if result is None:
+            lines.append("No acceptable installed artifact found.")
+        else:
+            lines.append(f"Selected {result.artifact_id} at {result.location}")
+            lines.append(f"Tool path: {result.path}")
+        stream = sys.stdout if result is not None else sys.stderr
+        print("\n".join(lines), file=stream)
+
+    return EXIT_SUCCESS if result is not None else EXIT_NOT_FOUND
+
+
 def _run_command(arguments: argparse.Namespace) -> int:
     if arguments.command == "validate-definition":
         return _validate_definition_command(arguments.definition, arguments.json)
@@ -340,6 +400,13 @@ def _run_command(arguments: argparse.Namespace) -> int:
             arguments.requirement,
             arguments.root,
             arguments.record,
+            arguments.json,
+        )
+    if arguments.command == "explain":
+        return _explain_command(
+            arguments.lock,
+            arguments.requirement,
+            arguments.root,
             arguments.json,
         )
 

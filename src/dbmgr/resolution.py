@@ -60,6 +60,15 @@ class ResolutionResult:
     )
 
 
+@dataclass(frozen=True)
+class ResolutionExplanation:
+    """The selected result, if any, and rejections encountered before selection."""
+
+    requirement: str
+    result: ResolutionResult | None
+    rejections: tuple[CandidateRejection, ...]
+
+
 def _validated_roots(roots: Sequence[str | Path]) -> tuple[Path, ...]:
     if isinstance(roots, (str, Path)) or not isinstance(roots, Sequence):
         raise ResolutionValidationError("roots must be a sequence of paths")
@@ -97,7 +106,21 @@ class Resolver:
     def resolve(self, requirement: str) -> ResolutionResult:
         """Return the first valid managed candidate without hashing output data."""
 
-        requirements = cast(dict[str, dict[str, object]], self._lockfile["requirements"])
+        explanation = self.explain(requirement)
+        if explanation.result is None:
+            raise ResolutionNotFoundError(requirement, explanation.rejections)
+        return explanation.result
+
+    def explain(self, requirement: str) -> ResolutionExplanation:
+        """Report the first valid candidate and all preceding rejections.
+
+        If no candidate resolves, the result is None and all searched locations
+        are included in the rejection list. Output data is not hashed.
+        """
+
+        requirements = cast(
+            dict[str, dict[str, object]], self._lockfile["requirements"]
+        )
         if (
             not isinstance(requirement, str)
             or not requirement
@@ -135,19 +158,22 @@ class Resolver:
                     outputs = cast(dict[str, object], specification["outputs"])
                     tool_path = cast(dict[str, object], outputs["tool_path"])
                     relative_path = cast(str, tool_path["path"])
-                    return ResolutionResult(
+                    result = ResolutionResult(
                         requirement=requirement,
                         artifact_id=candidate,
                         content_digest=cast(str, manifest["content_digest"]),
                         location=artifact_path,
                         path=artifact_path.joinpath(*relative_path.split("/")),
                     )
+                    return ResolutionExplanation(
+                        requirement, result, tuple(rejections)
+                    )
                 except (VerificationError, OSError) as error:
                     rejections.append(
                         CandidateRejection(candidate, location, str(error))
                     )
 
-        raise ResolutionNotFoundError(requirement, tuple(rejections))
+        return ResolutionExplanation(requirement, None, tuple(rejections))
 
 
 def resolution_record(result: ResolutionResult) -> dict[str, object]:
