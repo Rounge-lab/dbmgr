@@ -1,6 +1,7 @@
-lint-cmd: "pixi run lint"
+lint-cmd: "pixi run lint-fix"
 auto-lint: true
 test-cmd: "pixi run test"
+auto-test: true
 
 architect: true
 dry-run: false
