@@ -1,4 +1,4 @@
-"""Command-line interface for validation, staging, registration, and verification."""
+"""Command-line interface for validation, staging, fetching, and artifact management."""
 
 import argparse
 import json
@@ -9,6 +9,7 @@ from typing import Any
 
 from dbmgr.definition import DefinitionValidationError
 from dbmgr.external_verification import verify_external_artifact
+from dbmgr.fetching import fetch_record, fetch_stage
 from dbmgr.identity import artifact_id
 from dbmgr.loading import (
     CatalogLoadError,
@@ -49,8 +50,8 @@ def _build_parser() -> argparse.ArgumentParser:
         prog="dbmgr",
         description=(
             "Validate artifacts and lockfiles, calculate IDs, stage artifacts, "
-            "verify, publish, and register artifacts, and resolve managed or "
-            "external artifacts."
+            "fetch source files, verify, publish, and register artifacts, and "
+            "resolve managed or external artifacts."
         ),
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -101,6 +102,24 @@ def _build_parser() -> argparse.ArgumentParser:
     stage_parser.add_argument("--artifact", required=True, help="locked artifact ID")
     stage_parser.add_argument("--root", required=True, help="installation root")
     stage_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="emit machine-readable JSON",
+    )
+
+    fetch_parser = subparsers.add_parser(
+        "fetch",
+        help="verify or download locked source files into an existing stage",
+    )
+    fetch_parser.add_argument(
+        "--stage", required=True, help="existing source staging workspace"
+    )
+    fetch_parser.add_argument(
+        "--offline",
+        action="store_true",
+        help="verify existing files without network access",
+    )
+    fetch_parser.add_argument(
         "--json",
         action="store_true",
         help="emit machine-readable JSON",
@@ -316,6 +335,12 @@ def _stage_command(lock: str, artifact: str, root: str, as_json: bool) -> int:
     return EXIT_SUCCESS
 
 
+def _fetch_command(stage: str, offline: bool, as_json: bool) -> int:
+    result = fetch_stage(stage, offline=offline)
+    _emit_success(fetch_record(result), str(result.path), as_json)
+    return EXIT_SUCCESS
+
+
 def _verify_stage_command(stage: str, as_json: bool) -> int:
     result = verify_stage(stage)
     inventory_payload = [
@@ -492,6 +517,8 @@ def _run_command(arguments: argparse.Namespace) -> int:
         return _stage_command(
             arguments.lock, arguments.artifact, arguments.root, arguments.json
         )
+    if arguments.command == "fetch":
+        return _fetch_command(arguments.stage, arguments.offline, arguments.json)
     if arguments.command == "verify-stage":
         return _verify_stage_command(arguments.stage, arguments.json)
     if arguments.command == "publish":

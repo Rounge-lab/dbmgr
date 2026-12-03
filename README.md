@@ -3,18 +3,20 @@
 `dbmgr` validates pipeline artifact definitions and lockfiles, calculates stable
 IDs for exact artifact specifications, creates staging workspaces, verifies
 staged outputs, publishes managed artifacts, and resolves managed and
-catalog-backed external artifacts. It also explicitly fetches locked source files into existing staging workspaces
-through its Python API.
+catalog-backed external artifacts. It also explicitly fetches locked source
+files into existing staging workspaces through its CLI and Python API.
 
 ## CLI
 
-The current CLI supports eleven offline operations:
+The current CLI supports twelve operations. Only `fetch` may access the
+network; `fetch --offline` never does.
 
 ```bash
 dbmgr validate-definition databases/example-source.yaml
 dbmgr validate-lock databases.lock.yaml
 dbmgr artifact-id resolved-source-specification.yaml
 dbmgr stage --lock databases.lock.yaml --artifact "$ARTIFACT_ID" --root /work/dbmgr
+dbmgr fetch --stage "$STAGE"
 dbmgr verify-stage --stage "$STAGE"
 dbmgr publish --stage "$STAGE"
 dbmgr verify --root /work/dbmgr --artifact "$ARTIFACT_ID" --full
@@ -41,6 +43,7 @@ dbmgr validate-lock databases.lock.yaml --json
 dbmgr artifact-id resolved-source-specification.yaml --json
 dbmgr stage --lock databases.lock.yaml --artifact "$ARTIFACT_ID" \
   --root /work/dbmgr --json
+dbmgr fetch --stage "$STAGE" --json
 dbmgr verify-stage --stage "$STAGE" --json
 dbmgr publish --stage "$STAGE" --json
 dbmgr verify --root /work/dbmgr --artifact "$ARTIFACT_ID" --full --json
@@ -80,11 +83,27 @@ With `--json`, it prints an object containing only `artifact_id` and `path`.
 Multiple staging attempts for the same artifact get separate workspaces, even
 if a final artifact already exists.
 
-Source fetching is available through the Python API described below. Cleanup
-is not implemented yet. Failed or competing stages are retained for inspection;
-remove them manually only after ensuring that no operation is using them.
+Source fetching is available through the CLI and Python API described below.
+Cleanup is not implemented yet. Failed or competing stages are retained for
+inspection; remove them manually only after ensuring that no operation is using
+them.
 
 ### Source acquisition
+
+Fetch into an existing source stage explicitly:
+
+```bash
+dbmgr fetch --stage "$STAGE"
+dbmgr fetch --stage "$STAGE" --json
+dbmgr fetch --stage "$STAGE" --offline
+```
+
+By default, stdout contains only the absolute stage path and a newline.
+With `--json`, stdout contains the `fetch_record()` object described below.
+Errors go to stderr without a success record.
+
+Fetching validates the stage and its metadata before acquisition. It is never
+invoked automatically during resolution.
 
 `dbmgr.fetching.fetch_stage()` verifies or downloads the source files declared
 by an existing, validated source stage. It reads the locked specification,
@@ -145,7 +164,10 @@ modification throughout the operation, including between the final destination
 check and rename. Checksums establish integrity relative to the locked values,
 not publisher authenticity.
 
-The `fetch` CLI command is not exposed yet; use the Python API for acquisition.
+CLI failures use the documented exit codes: invalid input or missing
+acquisition metadata returns `2`; missing stages, metadata, or offline source
+files return `3`; checksum or unsafe-output failures return `4`; exhausted
+transfer attempts and other I/O failures return `6`.
 
 ### Staged-output verification
 
@@ -344,11 +366,10 @@ authenticity or proof of builder execution.
 
 ### Remaining operations
 
-The fetch CLI command, bundles, preflight, and cleanup are not yet implemented.
-Source acquisition is available through the Python API.
+Bundles, preflight, and cleanup are not yet implemented.
 
-The currently exposed CLI commands do not access the network. The source
-fetching API may access the network unless `offline=True` is supplied.
+Only explicit source fetching may access the network. Use `--offline` for the
+CLI or `offline=True` for the Python API to prohibit network access.
 
 ### Exit codes
 
