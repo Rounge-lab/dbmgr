@@ -5,8 +5,8 @@ from typing import cast
 
 from dbmgr.identity import artifact_id, canonical_specification_bytes
 from dbmgr.specification import (
-    SpecificationValidationError,
     _SHA256_PATTERN,
+    SpecificationValidationError,
     _validate_path,
     validate_index_specification,
     validate_source_specification,
@@ -202,9 +202,7 @@ def create_manifest(
 
     validated = _validate_specification(specification)
     if artifact_id(validated) != verification.artifact_id:
-        raise ManifestValidationError(
-            "$.artifact_id: does not match specification"
-        )
+        raise ManifestValidationError("$.artifact_id: does not match specification")
 
     outputs = cast(dict[str, object], validated["outputs"])
     manifest: dict[str, object] = {

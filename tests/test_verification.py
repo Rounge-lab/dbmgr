@@ -67,9 +67,7 @@ def make_stage(
         "artifacts": artifacts,
         "requirements": {"selected": {"acceptable": [selected_id]}},
     }
-    return create_stage(
-        lockfile, selected_id, tmp_path.resolve() / "root"
-    ).path
+    return create_stage(lockfile, selected_id, tmp_path.resolve() / "root").path
 
 
 def write_file(stage: Path, relative: str, contents: bytes) -> None:
@@ -175,7 +173,7 @@ def test_inventory_and_digest_are_canonical(tmp_path: Path) -> None:
         "data/stage.json": b"nested stage",
         "data/manifest.json": b"nested manifest",
         "data/receipt.json": b"nested receipt",
-        "data/\u00e9.txt": "unicode".encode(),
+        "data/\u00e9.txt": b"unicode",
     }
     for path, contents in files.items():
         write_file(stage, path, contents)
@@ -279,7 +277,9 @@ def test_source_missing_from_inventory(tmp_path: Path) -> None:
     stage = make_stage(tmp_path, specification)
     (stage / "data").mkdir()
 
-    with pytest.raises(VerificationError, match="source file is missing from inventory"):
+    with pytest.raises(
+        VerificationError, match="source file is missing from inventory"
+    ):
         verify_stage(stage)
 
 

@@ -257,9 +257,7 @@ def test_invalid_manifest_field(
 
 
 @pytest.mark.parametrize("field", ["path", "size", "sha256"])
-def test_missing_inventory_field(
-    index_manifest: dict[str, object], field: str
-) -> None:
+def test_missing_inventory_field(index_manifest: dict[str, object], field: str) -> None:
     del inventory_entries(index_manifest)[0][field]
     refresh_digest(index_manifest)
     with pytest.raises(ManifestValidationError, match="missing required field"):
@@ -302,7 +300,9 @@ def test_invalid_inventory_path(index_manifest: dict[str, object], path: str) ->
 
 
 @pytest.mark.parametrize("size", [-1, True, "1", None, 1.5])
-def test_invalid_inventory_size(index_manifest: dict[str, object], size: object) -> None:
+def test_invalid_inventory_size(
+    index_manifest: dict[str, object], size: object
+) -> None:
     inventory_entries(index_manifest)[0]["size"] = size
     refresh_digest(index_manifest)
     with pytest.raises(ManifestValidationError):
