@@ -114,7 +114,6 @@ def _create_external(tmp_path: Path, kind: str) -> ExternalFixture:
     source_id = artifact_id(source)
     index = _index_specification(source_id)
     index_id = artifact_id(index)
-    specification = source if kind == "source" else index
     selected_id = source_id if kind == "source" else index_id
 
     artifacts: dict[str, object] = {source_id: {"specification": source}}
@@ -130,9 +129,7 @@ def _create_external(tmp_path: Path, kind: str) -> ExternalFixture:
     (stage / "data" / "empty").mkdir(parents=True)
 
     files = (
-        {"data/source.txt": _SOURCE_BYTES}
-        if kind == "source"
-        else dict(_INDEX_FILES)
+        {"data/source.txt": _SOURCE_BYTES} if kind == "source" else dict(_INDEX_FILES)
     )
     files["data/receipt.json"] = _NESTED_METADATA
     for relative, contents in files.items():
@@ -246,9 +243,7 @@ def test_invalid_path_arguments(
 
 
 @pytest.mark.parametrize("field", ["root", "manifest"])
-def test_traversal_path_arguments(
-    source_external: ExternalFixture, field: str
-) -> None:
+def test_traversal_path_arguments(source_external: ExternalFixture, field: str) -> None:
     traversal = source_external.root.parent / "unused" / ".." / "target"
     root = traversal if field == "root" else source_external.root
     manifest = traversal if field == "manifest" else source_external.manifest
@@ -294,9 +289,7 @@ def test_missing_manifest(source_external: ExternalFixture) -> None:
         '{"schema_version":2}',
     ],
 )
-def test_invalid_manifest(
-    source_external: ExternalFixture, contents: str
-) -> None:
+def test_invalid_manifest(source_external: ExternalFixture, contents: str) -> None:
     source_external.manifest.write_text(contents, encoding="utf-8")
     with pytest.raises(VerificationError):
         _verify(source_external)
@@ -349,7 +342,9 @@ def test_nested_manifest_is_unexpected_output(source_external: ExternalFixture) 
     nested = source_external.root / "data/copied-manifest.json"
     shutil.copyfile(source_external.manifest, nested)
     with pytest.raises(VerificationError):
-        verify_external_artifact(source_external.root, nested, source_external.artifact_id)
+        verify_external_artifact(
+            source_external.root, nested, source_external.artifact_id
+        )
 
 
 def test_missing_required_empty_directory(external: ExternalFixture) -> None:
@@ -367,9 +362,7 @@ def test_wrong_declared_output_type(source_external: ExternalFixture) -> None:
 
 
 @pytest.mark.parametrize("name", ["stage.json", "receipt.json", "manifest.json"])
-def test_optional_root_metadata_directory(
-    external: ExternalFixture, name: str
-) -> None:
+def test_optional_root_metadata_directory(external: ExternalFixture, name: str) -> None:
     (external.root / name).mkdir()
     with pytest.raises(VerificationError):
         _verify(external)
@@ -386,7 +379,9 @@ def test_symlink_data_root(source_external: ExternalFixture) -> None:
     link = source_external.root.parent / "root-link"
     _symlink(source_external.root, link, directory=True)
     with pytest.raises((VerificationError, StorageValidationError)):
-        verify_external_artifact(link, source_external.manifest, source_external.artifact_id)
+        verify_external_artifact(
+            link, source_external.manifest, source_external.artifact_id
+        )
 
 
 def test_symlink_ancestor(source_external: ExternalFixture) -> None:
@@ -404,7 +399,9 @@ def test_symlink_explicit_manifest(source_external: ExternalFixture) -> None:
     link = source_external.manifest.parent / "manifest-link.json"
     _symlink(source_external.manifest, link)
     with pytest.raises((VerificationError, StorageValidationError)):
-        verify_external_artifact(source_external.root, link, source_external.artifact_id)
+        verify_external_artifact(
+            source_external.root, link, source_external.artifact_id
+        )
 
 
 @pytest.mark.parametrize("kind", ["file", "directory", "dangling"])
@@ -483,7 +480,13 @@ def test_verification_is_offline_and_read_only(
     assert _snapshot(external.root) == before_root
     assert _snapshot(external.manifest.parent) == before_manifests
     for directory in (external.root, external.manifest.parent):
-        for name in (".locks", ".staging", "receipt.json", "catalog.json", "catalog.yaml"):
+        for name in (
+            ".locks",
+            ".staging",
+            "receipt.json",
+            "catalog.json",
+            "catalog.yaml",
+        ):
             assert not (directory / name).exists()
 
 
@@ -494,6 +497,8 @@ def test_manifest_loader_does_not_hash(
         raise AssertionError("unexpected data hashing")
 
     monkeypatch.setattr("dbmgr.verification._hash_file", forbidden)
-    manifest = load_external_manifest(external.root, external.manifest, external.artifact_id)
+    manifest = load_external_manifest(
+        external.root, external.manifest, external.artifact_id
+    )
     assert manifest["artifact_id"] == external.artifact_id
     assert manifest["content_digest"] == external.digest
