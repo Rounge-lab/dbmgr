@@ -65,8 +65,12 @@ def _check_inventory(
     if actual_payload == expected:
         return
 
-    actual_by_path = {entry["path"]: entry for entry in actual_payload}
-    expected_by_path = {entry["path"]: entry for entry in expected}
+    actual_by_path: dict[str, dict[str, object]] = {
+        cast(str, entry["path"]): entry for entry in actual_payload
+    }
+    expected_by_path: dict[str, dict[str, object]] = {
+        cast(str, entry["path"]): entry for entry in expected
+    }
     actual_paths = set(actual_by_path)
     expected_paths = set(expected_by_path)
     missing = sorted(expected_paths - actual_paths)
@@ -131,7 +135,9 @@ def verify_managed_artifact(
 
     content_digest = inventory_content_digest(inventory)
     if content_digest != manifest["content_digest"]:
-        raise VerificationError(f"{artifact_path}: content digest differs from manifest")
+        raise VerificationError(
+            f"{artifact_path}: content digest differs from manifest"
+        )
 
     return ManagedVerificationResult(
         artifact_id=artifact_id,
