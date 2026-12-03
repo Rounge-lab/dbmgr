@@ -127,9 +127,7 @@ def _validate_specification(metadata: dict[str, object]) -> dict[str, object]:
         raise StorageValidationError(message) from error
 
     if artifact_id(specification) != metadata["artifact_id"]:
-        raise StorageValidationError(
-            "$.artifact_id: does not match $.specification"
-        )
+        raise StorageValidationError("$.artifact_id: does not match $.specification")
 
     if "acquisition" in metadata:
         if kind != "source":
@@ -151,7 +149,14 @@ def _reject_reserved_path(path: str, field: str) -> None:
         raise StorageValidationError(f"{field}: uses a reserved root metadata name")
 
 
-def _check_reserved_paths(specification: dict[str, object]) -> None:
+def validate_storage_specification_paths(specification: dict[str, object]) -> None:
+    """Reject reserved root metadata names in an already validated specification.
+
+    Source file paths and declared tool and required output paths may not have
+    ``stage.json``, ``manifest.json``, or ``receipt.json`` as their first
+    component. Violations raise ``StorageValidationError``.
+    """
+
     if specification["kind"] == "source":
         files = cast(list[dict[str, object]], specification["files"])
         for index, entry in enumerate(files):
@@ -180,7 +185,7 @@ def _load_metadata(stage: Path) -> tuple[str, dict[str, object]]:
     try:
         metadata = _validate_metadata_fields(parsed)
         specification = _validate_specification(metadata)
-        _check_reserved_paths(specification)
+        validate_storage_specification_paths(specification)
     except StorageValidationError as error:
         raise StorageValidationError(f"{metadata_path}: {error}") from error
 
@@ -209,9 +214,7 @@ def _check_declared_path(stage: Path, relative: str, expected_type: str) -> None
             return
         if expected_type == "directory" and stat.S_ISDIR(mode):
             return
-        if expected_type == "prefix" and (
-            stat.S_ISREG(mode) or stat.S_ISDIR(mode)
-        ):
+        if expected_type == "prefix" and (stat.S_ISREG(mode) or stat.S_ISDIR(mode)):
             return
         raise VerificationError(f"{relative}: expected {expected_type}")
 
@@ -312,7 +315,15 @@ def _check_source_files(
             )
 
 
-def _inventory_digest(inventory: tuple[FileInventoryEntry, ...]) -> str:
+def inventory_content_digest(inventory: tuple[FileInventoryEntry, ...]) -> str:
+    """Hash inventory entries in their supplied order using canonical JSON.
+
+    Entries are serialized as objects with path, size, and sha256 fields, with
+    sorted keys, compact separators, UTF-8 Unicode, and no trailing newline.
+    The result is prefixed with ``sha256:``. This function does not validate
+    or sort the entries.
+    """
+
     payload = [
         {"path": entry.path, "size": entry.size, "sha256": entry.sha256}
         for entry in inventory
@@ -347,5 +358,5 @@ def verify_stage(stage: str | Path) -> StageVerificationResult:
         artifact_id=recorded_id,
         path=stage_path,
         inventory=inventory,
-        content_digest=_inventory_digest(inventory),
+        content_digest=inventory_content_digest(inventory),
     )

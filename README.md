@@ -78,6 +78,12 @@ not modify staging data concurrently. JSON output contains `artifact_id`,
 `path`, `content_digest`, `inventory`, and `verification_level`, which is
 `"full"`. Each inventory entry contains `path`, `size`, and `sha256`.
 
+The Python implementation can construct and validate manifests containing the
+exact specification and artifact ID, a sorted file inventory and content digest,
+and the declared tool path. Manifests record declared specifications and
+verified file checksums; they do not prove how a builder was invoked. Manifest
+creation and validation do not write files.
+
 These commands do not access the network.
 
 ### Exit codes
