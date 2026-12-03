@@ -10,6 +10,7 @@ from typing import Any
 from dbmgr.definition import DefinitionValidationError
 from dbmgr.identity import artifact_id
 from dbmgr.loading import (
+    CatalogLoadError,
     DefinitionLoadError,
     LockfileLoadError,
     _parse_document,
@@ -46,7 +47,7 @@ def _build_parser() -> argparse.ArgumentParser:
         prog="dbmgr",
         description=(
             "Validate artifacts and lockfiles, calculate IDs, stage artifacts, "
-            "verify and publish artifacts, and resolve managed artifacts."
+            "verify and publish artifacts, and resolve managed or external artifacts."
         ),
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -144,15 +145,21 @@ def _build_parser() -> argparse.ArgumentParser:
 
     resolve_parser = subparsers.add_parser(
         "resolve",
-        help="resolve a locked requirement from managed roots",
+        help="resolve a locked requirement from managed roots and site catalogs",
     )
     resolve_parser.add_argument("--lock", required=True, help="lockfile YAML or JSON")
     resolve_parser.add_argument("--requirement", required=True, help="requirement name")
     resolve_parser.add_argument(
         "--root",
         action="append",
-        required=True,
+        default=[],
         help="managed installation root; may be supplied multiple times",
+    )
+    resolve_parser.add_argument(
+        "--catalog",
+        action="append",
+        default=[],
+        help="site catalog YAML or JSON; may be supplied multiple times",
     )
     resolve_parser.add_argument("--record", help="create a JSON resolution record")
     resolve_parser.add_argument(
@@ -170,8 +177,14 @@ def _build_parser() -> argparse.ArgumentParser:
     explain_parser.add_argument(
         "--root",
         action="append",
-        required=True,
+        default=[],
         help="managed installation root; may be supplied multiple times",
+    )
+    explain_parser.add_argument(
+        "--catalog",
+        action="append",
+        default=[],
+        help="site catalog YAML or JSON; may be supplied multiple times",
     )
     explain_parser.add_argument(
         "--json",
@@ -315,10 +328,11 @@ def _resolve_command(
     lock: str,
     requirement: str,
     roots: list[str],
+    catalogs: list[str],
     record_path: str | None,
     as_json: bool,
 ) -> int:
-    result = Resolver(lockfile=lock, roots=roots).resolve(requirement)
+    result = Resolver(lockfile=lock, roots=roots, catalogs=catalogs).resolve(requirement)
     record = resolution_record(result)
     if record_path is not None:
         serialized = json.dumps(
@@ -339,9 +353,12 @@ def _explain_command(
     lock: str,
     requirement: str,
     roots: list[str],
+    catalogs: list[str],
     as_json: bool,
 ) -> int:
-    explanation = Resolver(lockfile=lock, roots=roots).explain(requirement)
+    explanation = Resolver(lockfile=lock, roots=roots, catalogs=catalogs).explain(
+        requirement
+    )
     result = explanation.result
     payload: dict[str, object] = {
         "schema_version": 1,
@@ -399,6 +416,7 @@ def _run_command(arguments: argparse.Namespace) -> int:
             arguments.lock,
             arguments.requirement,
             arguments.root,
+            arguments.catalog,
             arguments.record,
             arguments.json,
         )
@@ -407,6 +425,7 @@ def _run_command(arguments: argparse.Namespace) -> int:
             arguments.lock,
             arguments.requirement,
             arguments.root,
+            arguments.catalog,
             arguments.json,
         )
 
@@ -431,6 +450,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"dbmgr: {error}", file=sys.stderr)
         return EXIT_VERIFICATION_FAILURE
     except (
+        CatalogLoadError,
         DefinitionLoadError,
         LockfileLoadError,
         DefinitionValidationError,

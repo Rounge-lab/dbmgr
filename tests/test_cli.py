@@ -1,11 +1,17 @@
 import hashlib
 import json
+import shutil
 from pathlib import Path
+from typing import cast
 
 import pytest
 
+from dbmgr import Resolver
 from dbmgr.cli import main
 from dbmgr.identity import artifact_id
+from dbmgr.loading import CatalogLoadError
+from dbmgr.publication import publish_stage
+from dbmgr.resolution import ResolutionNotFoundError
 from dbmgr.storage import create_stage
 
 
@@ -358,3 +364,209 @@ def test_verify_stage_requires_stage(capsys: pytest.CaptureFixture[str]) -> None
     assert error.value.code == 2
     assert captured.out == ""
     assert "required" in captured.err
+
+
+@pytest.fixture
+def external_source(
+    tmp_path: Path,
+    source_stage: tuple[Path, str],
+) -> tuple[Path, Path, Path, str, Path]:
+    stage, source_id = source_stage
+    published = publish_stage(stage).path
+    manifest = json.loads((published / "manifest.json").read_text(encoding="utf-8"))
+    lockfile = {
+        "schema_version": 1,
+        "artifacts": {source_id: {"specification": manifest["specification"]}},
+        "requirements": {"source": {"acceptable": [source_id]}},
+    }
+    lock = tmp_path / "external-lock.json"
+    lock.write_text(json.dumps(lockfile), encoding="utf-8")
+    external = tmp_path.resolve() / "external"
+    shutil.copytree(published / "data", external / "data")
+    manifest_path = tmp_path.resolve() / "external-manifest.json"
+    shutil.copyfile(published / "manifest.json", manifest_path)
+    catalog = tmp_path / "catalog.json"
+    catalog.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "artifacts": [
+                    {
+                        "id": source_id,
+                        "root": str(external),
+                        "manifest": str(manifest_path),
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    return lock, catalog, external, source_id, published
+
+
+def test_external_resolve_and_explain_cli(
+    tmp_path: Path,
+    external_source: tuple[Path, Path, Path, str, Path],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    lock, catalog, external, source_id, _ = external_source
+    record = tmp_path / "record.json"
+    arguments = [
+        "--lock",
+        str(lock),
+        "--requirement",
+        "source",
+        "--root",
+        str(tmp_path / "missing-root"),
+        "--catalog",
+        str(catalog),
+    ]
+
+    assert main(["resolve", *arguments, "--record", str(record)]) == 0
+    captured = capsys.readouterr()
+    assert captured.out == f"{external / 'data'}\n"
+    assert captured.err == ""
+    result = json.loads(record.read_text(encoding="utf-8"))
+    assert result["artifact_id"] == source_id
+    assert result["source_type"] == "external"
+    assert result["location"] == str(external)
+    assert result["tool_path"] == str(external / "data")
+    assert result["verification_level"] == "manifest_and_required_paths"
+
+    assert main(["explain", *arguments, "--json"]) == 0
+    explanation = json.loads(capsys.readouterr().out)
+    assert explanation["result"] == result
+    assert len(explanation["rejections"]) == 1
+
+
+def test_managed_precedes_external_for_same_id(
+    external_source: tuple[Path, Path, Path, str, Path],
+) -> None:
+    lock, catalog, _, source_id, published = external_source
+    root = published.parents[3]
+    result = Resolver(lock, [root], [catalog]).resolve("source")
+    assert result.artifact_id == source_id
+    assert result.source_type == "managed"
+    assert result.location == published
+
+
+def test_catalog_order_and_invalid_entry_fallback(
+    tmp_path: Path,
+    external_source: tuple[Path, Path, Path, str, Path],
+) -> None:
+    lock, catalog, external, source_id, _ = external_source
+    first = tmp_path / "first.json"
+    first.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "artifacts": [
+                    {
+                        "id": source_id,
+                        "root": str(tmp_path.resolve() / "missing"),
+                        "manifest": str(tmp_path.resolve() / "missing.json"),
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    resolver = Resolver(lock, [], [first, catalog])
+    explanation = resolver.explain("source")
+    assert explanation.result is not None
+    assert explanation.result.location == external
+    assert explanation.result.source_type == "external"
+    assert len(explanation.rejections) == 1
+    assert explanation.rejections[0].location == tmp_path.resolve() / "missing"
+    assert resolver.resolve("source") == explanation.result
+
+
+def test_external_candidate_precedes_managed_fallback(
+    tmp_path: Path,
+    external_source: tuple[Path, Path, Path, str, Path],
+) -> None:
+    lock, catalog, external, source_id, published = external_source
+    payload = json.loads(lock.read_text(encoding="utf-8"))
+    original = payload["artifacts"][source_id]["specification"]
+    fallback = dict(original)
+    fallback["name"] = "fallback"
+    fallback_id = artifact_id(fallback)
+    payload["artifacts"][fallback_id] = {"specification": fallback}
+    payload["requirements"]["source"]["acceptable"] = [source_id, fallback_id]
+    lock.write_text(json.dumps(payload), encoding="utf-8")
+
+    root = tmp_path.resolve() / "fallback-root"
+    stage = create_stage(cast(dict[str, object], payload), fallback_id, root).path
+    (stage / "data").mkdir()
+    (stage / "data/source.txt").write_bytes(b"source fixture\n")
+    publish_stage(stage)
+
+    result = Resolver(lock, [root], [catalog]).resolve("source")
+    assert result.artifact_id == source_id
+    assert result.location == external
+    assert result.source_type == "external"
+    assert published.exists()
+
+
+@pytest.mark.parametrize("damage", ["manifest", "output", "wrong-id"])
+def test_external_invalid_candidate_is_explained(
+    tmp_path: Path,
+    external_source: tuple[Path, Path, Path, str, Path],
+    damage: str,
+) -> None:
+    lock, catalog, external, _, _ = external_source
+    manifest = tmp_path / "external-manifest.json"
+    if damage == "manifest":
+        manifest.write_text("{", encoding="utf-8")
+    elif damage == "output":
+        (external / "data/source.txt").unlink()
+    else:
+        payload = json.loads(manifest.read_text(encoding="utf-8"))
+        payload["artifact_id"] = "sha256:" + "0" * 64
+        manifest.write_text(json.dumps(payload), encoding="utf-8")
+
+    resolver = Resolver(lock, [], [catalog])
+    explanation = resolver.explain("source")
+    assert explanation.result is None
+    assert len(explanation.rejections) == 1
+    assert explanation.rejections[0].reason
+    with pytest.raises(ResolutionNotFoundError):
+        resolver.resolve("source")
+
+
+def test_invalid_catalog_is_configuration_error(
+    external_source: tuple[Path, Path, Path, str, Path],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    lock, catalog, _, _, _ = external_source
+    catalog.write_text('{"schema_version":1,"schema_version":1}', encoding="utf-8")
+    with pytest.raises(CatalogLoadError):
+        Resolver(lock, [], [catalog])
+    assert main(
+        [
+            "resolve",
+            "--lock",
+            str(lock),
+            "--requirement",
+            "source",
+            "--catalog",
+            str(catalog),
+        ]
+    ) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err
+
+
+def test_external_resolution_does_not_hash(
+    external_source: tuple[Path, Path, Path, str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lock, catalog, external, _, _ = external_source
+
+    def forbidden(*args: object, **kwargs: object) -> None:
+        raise AssertionError("unexpected data hashing")
+
+    monkeypatch.setattr("dbmgr.verification._hash_file", forbidden)
+    (external / "data/source.txt").write_bytes(b"changed")
+    assert Resolver(lock, [], [catalog]).resolve("source").source_type == "external"

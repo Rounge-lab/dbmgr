@@ -1,8 +1,7 @@
-"""Resolve exact locked requirements against managed installation roots.
+"""Resolve exact locked requirements against managed roots and site catalogs.
 
 Routine resolution validates manifest consistency and declared path types, but
-does not verify complete data integrity. Use full managed-artifact verification
-to rehash output data. Resolution is not a race-free snapshot.
+does not hash output data. Resolution is not a race-free snapshot.
 """
 
 from collections.abc import Sequence
@@ -10,8 +9,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, cast
 
-from dbmgr.loading import load_lockfile
-from dbmgr.managed_verification import load_managed_manifest
+from dbmgr.loading import _parse_document, load_catalog, load_lockfile
+from dbmgr.managed_verification import (
+    _check_directory_path,
+    _check_metadata,
+    load_managed_manifest,
+)
+from dbmgr.manifest import ManifestValidationError, validate_manifest
 from dbmgr.storage import artifact_directory
 from dbmgr.verification import VerificationError, _check_declared_outputs
 
@@ -54,7 +58,7 @@ class ResolutionResult:
     content_digest: str
     location: Path
     path: Path
-    source_type: Literal["managed"] = "managed"
+    source_type: Literal["managed", "external"] = "managed"
     verification_level: Literal["manifest_and_required_paths"] = (
         "manifest_and_required_paths"
     )
@@ -69,42 +73,112 @@ class ResolutionExplanation:
     rejections: tuple[CandidateRejection, ...]
 
 
-def _validated_roots(roots: Sequence[str | Path]) -> tuple[Path, ...]:
-    if isinstance(roots, (str, Path)) or not isinstance(roots, Sequence):
-        raise ResolutionValidationError("roots must be a sequence of paths")
-    if not roots:
-        raise ResolutionValidationError("at least one root is required")
+def _validated_paths(
+    paths: Sequence[str | Path],
+    label: str,
+) -> tuple[Path, ...]:
+    if isinstance(paths, (str, Path)) or not isinstance(paths, Sequence):
+        raise ResolutionValidationError(f"{label} must be a sequence of paths")
 
     result: list[Path] = []
-    for root in roots:
-        if not isinstance(root, (str, Path)):
-            raise ResolutionValidationError("each root must be a string or Path")
-        if isinstance(root, str) and (not root or "\x00" in root):
-            raise ResolutionValidationError("root must be nonempty and contain no NUL")
-        path = Path(root)
+    for value in paths:
+        if not isinstance(value, (str, Path)):
+            raise ResolutionValidationError(f"each {label} entry must be a string or Path")
+        if isinstance(value, str) and (not value or "\x00" in value):
+            raise ResolutionValidationError(
+                f"{label} entry must be nonempty and contain no NUL"
+            )
+        path = Path(value)
         if "\x00" in str(path):
-            raise ResolutionValidationError("root must not contain NUL")
+            raise ResolutionValidationError(f"{label} entry must not contain NUL")
         if ".." in path.parts:
             raise ResolutionValidationError(
-                f"{root}: traversal components are not allowed"
+                f"{value}: traversal components are not allowed"
             )
         result.append(path.absolute())
     return tuple(result)
 
 
+def _load_external_manifest(
+    root: Path,
+    manifest_path: Path,
+    artifact_id: str,
+) -> dict[str, object]:
+    """Load an external manifest without hashing or following artifact symlinks."""
+
+    _check_directory_path(root)
+    _check_directory_path(manifest_path.parent)
+    _check_metadata(manifest_path, required=True)
+    try:
+        parsed = _parse_document(manifest_path, ManifestValidationError)
+        validate_manifest(parsed)
+    except ManifestValidationError as error:
+        raise VerificationError(f"{manifest_path}: {error}") from error
+
+    manifest = cast(dict[str, object], parsed)
+    if manifest["artifact_id"] != artifact_id:
+        raise VerificationError(
+            f"{manifest_path}: artifact ID does not match requested ID {artifact_id}"
+        )
+    return manifest
+
+
+def _candidate_result(
+    requirement: str,
+    candidate: str,
+    location: Path,
+    manifest: dict[str, object],
+    locked_specification: dict[str, object],
+    source_type: Literal["managed", "external"],
+) -> ResolutionResult:
+    specification = cast(dict[str, object], manifest["specification"])
+    if specification != locked_specification:
+        raise VerificationError(
+            f"{location}: manifest specification does not match the lockfile"
+        )
+
+    constraints = cast(dict[str, object], specification.get("constraints", {}))
+    if constraints:
+        keys = ", ".join(sorted(constraints))
+        raise VerificationError(f"unsupported constraint keys: {keys}")
+
+    _check_declared_outputs(location, specification)
+    outputs = cast(dict[str, object], specification["outputs"])
+    tool_path = cast(dict[str, object], outputs["tool_path"])
+    relative_path = cast(str, tool_path["path"])
+    return ResolutionResult(
+        requirement=requirement,
+        artifact_id=candidate,
+        content_digest=cast(str, manifest["content_digest"]),
+        location=location,
+        path=location.joinpath(*relative_path.split("/")),
+        source_type=source_type,
+    )
+
+
 class Resolver:
-    """Resolve a validated lockfile's requirements in candidate and root order."""
+    """Resolve requirements in candidate, managed-root, and catalog order.
+
+    Catalogs are loaded and validated at construction time. Invalid or
+    unreadable catalogs are configuration errors, rather than candidate
+    rejections. Individual catalog entries are checked during resolution.
+    """
 
     def __init__(
         self,
         lockfile: str | Path,
         roots: Sequence[str | Path],
+        catalogs: Sequence[str | Path] = (),
     ) -> None:
         self._lockfile = load_lockfile(lockfile)
-        self._roots = _validated_roots(roots)
+        self._roots = _validated_paths(roots, "roots")
+        catalog_paths = _validated_paths(catalogs, "catalogs")
+        if not self._roots and not catalog_paths:
+            raise ResolutionValidationError("at least one root or catalog is required")
+        self._catalogs = tuple(load_catalog(path) for path in catalog_paths)
 
     def resolve(self, requirement: str) -> ResolutionResult:
-        """Return the first valid managed candidate without hashing output data."""
+        """Return the first valid candidate without hashing output data."""
 
         explanation = self.explain(requirement)
         if explanation.result is None:
@@ -140,38 +214,46 @@ class Resolver:
                 location = artifact_directory(root, candidate)
                 try:
                     artifact_path, manifest = load_managed_manifest(root, candidate)
-                    specification = cast(dict[str, object], manifest["specification"])
-                    if specification != locked_specification:
-                        raise VerificationError(
-                            f"{artifact_path}: manifest specification "
-                            "does not match the lockfile"
-                        )
-
-                    constraints = cast(
-                        dict[str, object], specification.get("constraints", {})
+                    result = _candidate_result(
+                        requirement,
+                        candidate,
+                        artifact_path,
+                        manifest,
+                        locked_specification,
+                        "managed",
                     )
-                    if constraints:
-                        keys = ", ".join(sorted(constraints))
-                        raise VerificationError(f"unsupported constraint keys: {keys}")
-
-                    _check_declared_outputs(artifact_path, specification)
-                    outputs = cast(dict[str, object], specification["outputs"])
-                    tool_path = cast(dict[str, object], outputs["tool_path"])
-                    relative_path = cast(str, tool_path["path"])
-                    result = ResolutionResult(
-                        requirement=requirement,
-                        artifact_id=candidate,
-                        content_digest=cast(str, manifest["content_digest"]),
-                        location=artifact_path,
-                        path=artifact_path.joinpath(*relative_path.split("/")),
-                    )
-                    return ResolutionExplanation(
-                        requirement, result, tuple(rejections)
-                    )
+                    return ResolutionExplanation(requirement, result, tuple(rejections))
                 except (VerificationError, OSError) as error:
                     rejections.append(
                         CandidateRejection(candidate, location, str(error))
                     )
+
+            for catalog in self._catalogs:
+                entries = cast(list[dict[str, str]], catalog["artifacts"])
+                for entry in entries:
+                    if entry["id"] != candidate:
+                        continue
+                    location = Path(entry["root"])
+                    manifest_path = Path(entry["manifest"])
+                    try:
+                        manifest = _load_external_manifest(
+                            location, manifest_path, candidate
+                        )
+                        result = _candidate_result(
+                            requirement,
+                            candidate,
+                            location,
+                            manifest,
+                            locked_specification,
+                            "external",
+                        )
+                        return ResolutionExplanation(
+                            requirement, result, tuple(rejections)
+                        )
+                    except (VerificationError, OSError) as error:
+                        rejections.append(
+                            CandidateRejection(candidate, location, str(error))
+                        )
 
         return ResolutionExplanation(requirement, None, tuple(rejections))
 

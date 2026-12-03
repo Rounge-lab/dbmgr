@@ -2,7 +2,8 @@
 
 `dbmgr` validates pipeline artifact definitions and lockfiles, calculates stable
 IDs for exact artifact specifications, creates staging workspaces, verifies
-staged outputs, publishes managed artifacts, and resolves managed artifacts.
+staged outputs, publishes managed artifacts, and resolves managed and
+catalog-backed external artifacts.
 
 ## CLI
 
@@ -17,9 +18,9 @@ dbmgr verify-stage --stage "$STAGE"
 dbmgr publish --stage "$STAGE"
 dbmgr verify --root /work/dbmgr --artifact "$ARTIFACT_ID" --full
 dbmgr resolve --lock databases.lock.yaml --requirement source \
-  --root /shared/dbmgr --root /work/dbmgr
+  --root /shared/dbmgr --root /work/dbmgr --catalog /etc/dbmgr/catalog.yaml
 dbmgr explain --lock databases.lock.yaml --requirement source \
-  --root /shared/dbmgr --root /work/dbmgr
+  --root /shared/dbmgr --catalog /etc/dbmgr/catalog.yaml
 ```
 
 Definitions and specifications may be YAML (`.yaml` or `.yml`) or JSON
@@ -40,7 +41,7 @@ dbmgr verify --root /work/dbmgr --artifact "$ARTIFACT_ID" --full --json
 dbmgr resolve --lock databases.lock.yaml --requirement source \
   --root /shared/dbmgr --json --record run-resolution.json
 dbmgr explain --lock databases.lock.yaml --requirement source \
-  --root /shared/dbmgr --json
+  --catalog /etc/dbmgr/catalog.yaml --json
 ```
 
 The `artifact-id` command prints the ID by itself by default, making it
@@ -154,24 +155,30 @@ recorded manifest, not publisher authenticity, runtime compatibility, or
 builder execution. It is not a race-free snapshot: artifacts must not be
 modified during verification.
 
-### Managed-artifact resolution
+### Artifact resolution
 
 `resolve` searches the lockfile's acceptable exact artifact IDs in their listed
-order. Candidate preference takes precedence over root order; root order breaks
-ties for the same ID. Matching uses exact IDs, not names or versions.
+order. For each ID, it searches managed roots in order, then matching entries in
+site catalogs in catalog and entry order. Candidate preference takes precedence
+over location order. Matching uses exact IDs, not names or versions. Supply at
+least one `--root` or `--catalog`; either option may be repeated.
 
 The returned path is tool-ready and may be a prefix that does not exist as a
 standalone entry. An index's inputs need not be installed to resolve an existing
 index, although their specifications must be present in the lockfile.
 
-Resolution validates manifests and declared path types without hashing output
-bytes. Use `verify --full` for a full integrity check. All nonempty constraint
+Resolution validates manifests, locked specifications, and declared path types
+without hashing output bytes. Use `verify --full` for a full integrity check of
+a managed artifact. Full external verification is not implemented. External
+artifacts may change independently of their manifests. All nonempty constraint
 mappings currently fail closed. If no candidate resolves, rejection reasons
 are reported for the searched locations.
 
 An optional `--record` writes a JSON resolution record. Record files are created
-exclusively; existing files are never overwritten. Resolution is offline and
-does not install or build artifacts. It is not a race-free snapshot.
+exclusively; existing files are never overwritten. The record identifies the
+source as `managed` or `external` and includes the manifest content digest.
+Resolution is offline and does not install or build artifacts. It is not a
+race-free snapshot.
 
 `explain` performs the same search and reports each rejection encountered before
 the selected result. It stops at the first valid candidate, just like `resolve`.
@@ -189,11 +196,13 @@ from dbmgr import Resolver
 resolver = Resolver(
     lockfile="databases.lock.yaml",
     roots=["/shared/dbmgr", "/work/dbmgr"],
+    catalogs=["/etc/dbmgr/catalog.yaml"],
 )
 result = resolver.resolve("source")
 print(result.path)
 print(result.artifact_id)
 print(result.content_digest)
+print(result.source_type)
 
 explanation = resolver.explain("source")
 print(explanation.result)
@@ -211,7 +220,8 @@ validation errors.
 `dbmgr.loading.load_catalog` loads YAML or JSON using the strict shared parser.
 Each entry declares an exact artifact ID, an absolute data root, and an
 absolute manifest path. Entry order is preserved, and multiple locations may be
-listed for one ID.
+listed for one ID. The manifest uses the same format as a managed manifest,
+with output paths relative to the external root.
 
 ```python
 from dbmgr.loading import load_catalog
@@ -219,12 +229,15 @@ from dbmgr.loading import load_catalog
 catalog = load_catalog("site-catalog.yaml")
 ```
 
-Loading does not inspect files, verify data, or establish compatibility.
-Catalog-backed resolution and external registration remain unimplemented.
+Catalogs are loaded and validated when a resolver is constructed. An invalid or
+unreadable catalog fails configuration; an invalid individual artifact location
+is reported as a candidate rejection and resolution continues. Catalogs provide
+locations, not compatibility assertions. Loading a catalog alone does not
+inspect its files or verify data. External registration is not yet implemented.
 
 ### Remaining operations
 
-Catalog-backed resolution and external registration, fetching, bundles,
+External registration and full external verification, fetching, bundles,
 preflight, and cleanup are not yet implemented.
 
 These commands do not access the network.
