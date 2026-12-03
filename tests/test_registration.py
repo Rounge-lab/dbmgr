@@ -10,8 +10,6 @@ from dbmgr.external_verification import verify_external_artifact
 from dbmgr.identity import artifact_id
 from dbmgr.manifest import validate_manifest
 from dbmgr.registration import register_external_artifact, registration_record
-from dbmgr.storage import StorageValidationError
-from dbmgr.verification import VerificationError
 
 
 @pytest.fixture
@@ -122,4 +120,10 @@ def test_existing_manifest_is_not_overwritten(
     source: tuple[dict[str, object], str, Path, Path],
 ) -> None:
     lockfile, source_id, directory, manifest_path = source
-    manifest_path.write_bytes b""
+    original = b"existing malformed manifest\n"
+    manifest_path.write_bytes(original)
+
+    with pytest.raises(FileExistsError):
+        register_external_artifact(lockfile, source_id, directory, manifest_path)
+
+    assert manifest_path.read_bytes() == original
