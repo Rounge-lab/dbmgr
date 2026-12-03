@@ -52,7 +52,7 @@ def validate_catalog(catalog: object) -> None:
     try:
         canonical_specification_bytes(catalog)
     except (TypeError, ValueError) as error:
-        raise CatalogValidationError(str(error)) from error
+        raise CatalogValidationError(f"$: {error}") from error
 
     _validate_fields(catalog, "$", {"schema_version", "artifacts"})
     validated = cast(_Catalog, catalog)
