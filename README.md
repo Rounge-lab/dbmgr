@@ -3,7 +3,8 @@
 `dbmgr` validates pipeline artifact definitions and lockfiles, calculates stable
 IDs for exact artifact specifications, creates staging workspaces, verifies
 staged outputs, publishes managed artifacts, and resolves managed and
-catalog-backed external artifacts.
+catalog-backed external artifacts. It also explicitly fetches locked source files into existing staging workspaces
+through its Python API.
 
 ## CLI
 
@@ -79,9 +80,72 @@ With `--json`, it prints an object containing only `artifact_id` and `path`.
 Multiple staging attempts for the same artifact get separate workspaces, even
 if a final artifact already exists.
 
-Fetching and cleanup are not implemented yet. Failed or competing stages are
-retained for inspection; remove them manually only after ensuring that no
-operation is using them.
+Source fetching is available through the Python API described below. Cleanup
+is not implemented yet. Failed or competing stages are retained for inspection;
+remove them manually only after ensuring that no operation is using them.
+
+### Source acquisition
+
+`dbmgr.fetching.fetch_stage()` verifies or downloads the source files declared
+by an existing, validated source stage. It reads the locked specification,
+expected SHA-256 checksums, and acquisition metadata from `stage.json`. Index
+stages are not supported.
+
+```python
+from dbmgr.fetching import fetch_record, fetch_stage
+
+result = fetch_stage(STAGE)
+record = fetch_record(result)
+```
+
+Matching existing files are hashed and reused without downloading. Existing
+files with incorrect checksums are rejected and never overwritten. Missing
+files require acquisition URLs recorded in the stage metadata.
+
+Mirrors are tried in their recorded order. Transfer failures, unsafe redirects,
+and checksum mismatches allow the next mirror to be attempted. Local filesystem
+failures stop fetching rather than trying another mirror. Each mirror is tried
+once per call; transfer resumption is not supported.
+
+Downloads are written to temporary files beside their destinations and renamed
+to their declared paths only after their locked checksums have been verified.
+Failed transfers are cleaned up; if cleanup itself fails, a temporary file may
+remain and requires inspection. Unsafe paths, symlinks, special files, and
+root-level publication metadata are rejected.
+
+To verify existing source files without allowing network access:
+
+```python
+result = fetch_stage(STAGE, offline=True)
+```
+
+Offline mode never constructs a network opener or downloads files. A missing
+source file raises `FileNotFoundError`, even if acquisition URLs are available.
+
+Fetching is not atomic across all source files. Files successfully verified and
+installed before a later failure remain in the stage. Retrying reuses those
+matching files and attempts the remaining missing files.
+
+`FetchResult` contains `artifact_id`, the absolute stage `path`, and a tuple of
+file results. Each file result contains `path`, `size`, `sha256`, and `status`
+(`"downloaded"` or `"existing"`). `fetch_record()` returns a JSON-compatible
+object with `schema_version: 1` and the same information, without acquisition
+URLs.
+
+If all mirrors fail, fetching raises `VerificationError` when any attempt had
+a checksum mismatch; otherwise it raises `FetchError`, an `OSError` subclass.
+Mirror diagnostics omit URLs and response bodies.
+
+Fetching does not create a stage, modify `stage.json` or artifact identity,
+publish an artifact, extract archives, or execute builders. Run `verify-stage`
+and `publish` separately after acquisition. Resolution never triggers fetching.
+
+Fetching is not a race-free snapshot. Callers must prevent concurrent stage
+modification throughout the operation, including between the final destination
+check and rename. Checksums establish integrity relative to the locked values,
+not publisher authenticity.
+
+The `fetch` CLI command is not exposed yet; use the Python API for acquisition.
 
 ### Staged-output verification
 
@@ -280,9 +344,11 @@ authenticity or proof of builder execution.
 
 ### Remaining operations
 
-Fetching, bundles, preflight, and cleanup are not yet implemented.
+The fetch CLI command, bundles, preflight, and cleanup are not yet implemented.
+Source acquisition is available through the Python API.
 
-These commands do not access the network.
+The currently exposed CLI commands do not access the network. The source
+fetching API may access the network unless `offline=True` is supplied.
 
 ### Exit codes
 
