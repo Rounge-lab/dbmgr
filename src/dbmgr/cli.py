@@ -1,4 +1,4 @@
-"""Command-line interface for validation, identity, staging, and publication."""
+"""Command-line interface for validation, staging, verification, and publication."""
 
 import argparse
 import json
@@ -16,6 +16,7 @@ from dbmgr.loading import (
     load_lockfile,
 )
 from dbmgr.lockfile import LockfileValidationError
+from dbmgr.managed_verification import verify_managed_artifact
 from dbmgr.publication import PublicationConflictError, publish_stage
 from dbmgr.specification import (
     SpecificationValidationError,
@@ -38,7 +39,7 @@ def _build_parser() -> argparse.ArgumentParser:
         prog="dbmgr",
         description=(
             "Validate artifacts and lockfiles, calculate IDs, stage artifacts, "
-            "verify staged outputs, and publish artifacts."
+            "verify staged and managed outputs, and publish artifacts."
         ),
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -111,6 +112,24 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     publish_parser.add_argument("--stage", required=True, help="staging workspace")
     publish_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="emit machine-readable JSON",
+    )
+
+    verify_parser = subparsers.add_parser(
+        "verify",
+        help="fully verify a managed artifact",
+    )
+    verify_parser.add_argument("--root", required=True, help="installation root")
+    verify_parser.add_argument("--artifact", required=True, help="artifact ID")
+    verify_parser.add_argument(
+        "--full",
+        action="store_true",
+        required=True,
+        help="hash and verify all output files",
+    )
+    verify_parser.add_argument(
         "--json",
         action="store_true",
         help="emit machine-readable JSON",
@@ -228,6 +247,26 @@ def _publish_command(stage: str, as_json: bool) -> int:
     return EXIT_SUCCESS
 
 
+def _verify_command(root: str, artifact: str, as_json: bool) -> int:
+    result = verify_managed_artifact(root, artifact)
+    inventory_payload = [
+        {"path": entry.path, "size": entry.size, "sha256": entry.sha256}
+        for entry in result.inventory
+    ]
+    _emit_success(
+        {
+            "artifact_id": result.artifact_id,
+            "path": str(result.path),
+            "content_digest": result.content_digest,
+            "inventory": inventory_payload,
+            "verification_level": result.verification_level,
+        },
+        f"Verified artifact: {result.path}",
+        as_json,
+    )
+    return EXIT_SUCCESS
+
+
 def _run_command(arguments: argparse.Namespace) -> int:
     if arguments.command == "validate-definition":
         return _validate_definition_command(arguments.definition, arguments.json)
@@ -243,6 +282,8 @@ def _run_command(arguments: argparse.Namespace) -> int:
         return _verify_stage_command(arguments.stage, arguments.json)
     if arguments.command == "publish":
         return _publish_command(arguments.stage, arguments.json)
+    if arguments.command == "verify":
+        return _verify_command(arguments.root, arguments.artifact, arguments.json)
 
     raise AssertionError(f"Unhandled command: {arguments.command}")
 

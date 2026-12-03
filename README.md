@@ -6,7 +6,7 @@ staged outputs, and publishes managed artifacts.
 
 ## CLI
 
-The current CLI supports six offline operations:
+The current CLI supports seven offline operations:
 
 ```bash
 dbmgr validate-definition databases/example-source.yaml
@@ -15,6 +15,7 @@ dbmgr artifact-id resolved-source-specification.yaml
 dbmgr stage --lock databases.lock.yaml --artifact "$ARTIFACT_ID" --root /work/dbmgr
 dbmgr verify-stage --stage "$STAGE"
 dbmgr publish --stage "$STAGE"
+dbmgr verify --root /work/dbmgr --artifact "$ARTIFACT_ID" --full
 ```
 
 Definitions and specifications may be YAML (`.yaml` or `.yml`) or JSON
@@ -31,6 +32,7 @@ dbmgr stage --lock databases.lock.yaml --artifact "$ARTIFACT_ID" \
   --root /work/dbmgr --json
 dbmgr verify-stage --stage "$STAGE" --json
 dbmgr publish --stage "$STAGE" --json
+dbmgr verify --root /work/dbmgr --artifact "$ARTIFACT_ID" --full --json
 ```
 
 The `artifact-id` command prints the ID by itself by default, making it
@@ -123,8 +125,28 @@ Manifests record declared specifications and verified file checksums; they do no
 prove how a builder was invoked. Checksums establish integrity relative to
 recorded values, not publisher authenticity.
 
-Managed-artifact resolution and standalone verification are not implemented
-yet.
+### Managed-artifact verification
+
+`verify --full` validates the managed manifest, checks required outputs and the
+declared tool path, and hashes all output files. It compares the resulting
+inventory and content digest with the manifest. Missing or malformed manifests
+and corrupted data are verification failures.
+
+Root-level `manifest.json`, `stage.json`, and `receipt.json` are excluded from
+the output inventory; nested files with those names are included. Optional
+staging and receipt metadata contents are not authoritative.
+
+The command reports the absolute artifact directory, which is not necessarily
+the tool-ready path. JSON output contains `artifact_id`, `path`,
+`content_digest`, `inventory`, and `verification_level` (`"full"`). Inventory
+entries contain `path`, `size`, and `sha256`.
+
+Verification is read-only and offline. It establishes integrity relative to the
+recorded manifest, not publisher authenticity, runtime compatibility, or
+builder execution. It is not a race-free snapshot: artifacts must not be
+modified during verification.
+
+Managed-artifact resolution is not implemented yet.
 
 These commands do not access the network.
 
@@ -135,7 +157,7 @@ These commands do not access the network.
 | `0` | Command succeeded. |
 | `2` | Invalid input, parse error, or validation failure. |
 | `3` | A requested file was not found. |
-| `4` | Staged-output verification failure. |
+| `4` | Artifact output or manifest verification failure. |
 | `5` | Publication conflict. |
 | `6` | Other input/output error. |
 
