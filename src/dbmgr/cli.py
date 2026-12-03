@@ -1,4 +1,4 @@
-"""Command-line interface for dbmgr validation and artifact identity."""
+"""Command-line interface for dbmgr validation, identity, and staging."""
 
 import argparse
 import json
@@ -21,6 +21,7 @@ from dbmgr.specification import (
     validate_index_specification,
     validate_source_specification,
 )
+from dbmgr.storage import StorageValidationError, create_stage
 
 EXIT_SUCCESS = 0
 EXIT_INVALID_INPUT = 2
@@ -33,7 +34,7 @@ EXIT_IO_FAILURE = 6
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="dbmgr",
-        description="Validate artifact definitions and lockfiles, and calculate IDs.",
+        description="Validate artifacts and lockfiles, calculate IDs, and stage artifacts.",
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
@@ -70,6 +71,19 @@ def _build_parser() -> argparse.ArgumentParser:
         help="resolved source or index specification YAML or JSON",
     )
     artifact_id_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="emit machine-readable JSON",
+    )
+
+    stage_parser = subparsers.add_parser(
+        "stage",
+        help="create a staging workspace for a locked artifact",
+    )
+    stage_parser.add_argument("--lock", required=True, help="lockfile YAML or JSON")
+    stage_parser.add_argument("--artifact", required=True, help="locked artifact ID")
+    stage_parser.add_argument("--root", required=True, help="installation root")
+    stage_parser.add_argument(
         "--json",
         action="store_true",
         help="emit machine-readable JSON",
@@ -139,6 +153,18 @@ def _artifact_id_command(path: str, as_json: bool) -> int:
     return EXIT_SUCCESS
 
 
+def _stage_command(lock: str, artifact: str, root: str, as_json: bool) -> int:
+    lockfile = load_lockfile(lock)
+    result = create_stage(lockfile, artifact, root)
+    path = str(result.path)
+    _emit_success(
+        {"artifact_id": result.artifact_id, "path": path},
+        path,
+        as_json,
+    )
+    return EXIT_SUCCESS
+
+
 def _run_command(arguments: argparse.Namespace) -> int:
     if arguments.command == "validate-definition":
         return _validate_definition_command(arguments.definition, arguments.json)
@@ -146,6 +172,10 @@ def _run_command(arguments: argparse.Namespace) -> int:
         return _validate_lock_command(arguments.lockfile, arguments.json)
     if arguments.command == "artifact-id":
         return _artifact_id_command(arguments.specification, arguments.json)
+    if arguments.command == "stage":
+        return _stage_command(
+            arguments.lock, arguments.artifact, arguments.root, arguments.json
+        )
 
     raise AssertionError(f"Unhandled command: {arguments.command}")
 
@@ -164,6 +194,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         DefinitionValidationError,
         LockfileValidationError,
         SpecificationValidationError,
+        StorageValidationError,
         ValueError,
     ) as error:
         print(f"dbmgr: {error}", file=sys.stderr)
