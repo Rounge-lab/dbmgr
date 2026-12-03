@@ -1,9 +1,10 @@
-"""Command-line interface for validation, staging, verification, and publication."""
+"""Command-line interface for validation, staging, verification, and resolution."""
 
 import argparse
 import json
 import sys
 from collections.abc import Sequence
+from pathlib import Path
 from typing import Any
 
 from dbmgr.definition import DefinitionValidationError
@@ -18,6 +19,12 @@ from dbmgr.loading import (
 from dbmgr.lockfile import LockfileValidationError
 from dbmgr.managed_verification import verify_managed_artifact
 from dbmgr.publication import PublicationConflictError, publish_stage
+from dbmgr.resolution import (
+    ResolutionNotFoundError,
+    ResolutionValidationError,
+    Resolver,
+    resolution_record,
+)
 from dbmgr.specification import (
     SpecificationValidationError,
     validate_index_specification,
@@ -39,7 +46,7 @@ def _build_parser() -> argparse.ArgumentParser:
         prog="dbmgr",
         description=(
             "Validate artifacts and lockfiles, calculate IDs, stage artifacts, "
-            "verify staged and managed outputs, and publish artifacts."
+            "verify and publish artifacts, and resolve managed artifacts."
         ),
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -130,6 +137,25 @@ def _build_parser() -> argparse.ArgumentParser:
         help="hash and verify all output files",
     )
     verify_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="emit machine-readable JSON",
+    )
+
+    resolve_parser = subparsers.add_parser(
+        "resolve",
+        help="resolve a locked requirement from managed roots",
+    )
+    resolve_parser.add_argument("--lock", required=True, help="lockfile YAML or JSON")
+    resolve_parser.add_argument("--requirement", required=True, help="requirement name")
+    resolve_parser.add_argument(
+        "--root",
+        action="append",
+        required=True,
+        help="managed installation root; may be supplied multiple times",
+    )
+    resolve_parser.add_argument("--record", help="create a JSON resolution record")
+    resolve_parser.add_argument(
         "--json",
         action="store_true",
         help="emit machine-readable JSON",
@@ -267,6 +293,30 @@ def _verify_command(root: str, artifact: str, as_json: bool) -> int:
     return EXIT_SUCCESS
 
 
+def _resolve_command(
+    lock: str,
+    requirement: str,
+    roots: list[str],
+    record_path: str | None,
+    as_json: bool,
+) -> int:
+    result = Resolver(lockfile=lock, roots=roots).resolve(requirement)
+    record = resolution_record(result)
+    if record_path is not None:
+        serialized = json.dumps(
+            record,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+            allow_nan=False,
+        )
+        with Path(record_path).open("x", encoding="utf-8", newline="\n") as stream:
+            stream.write(serialized + "\n")
+
+    _emit_success(record, str(result.path), as_json)
+    return EXIT_SUCCESS
+
+
 def _run_command(arguments: argparse.Namespace) -> int:
     if arguments.command == "validate-definition":
         return _validate_definition_command(arguments.definition, arguments.json)
@@ -284,6 +334,14 @@ def _run_command(arguments: argparse.Namespace) -> int:
         return _publish_command(arguments.stage, arguments.json)
     if arguments.command == "verify":
         return _verify_command(arguments.root, arguments.artifact, arguments.json)
+    if arguments.command == "resolve":
+        return _resolve_command(
+            arguments.lock,
+            arguments.requirement,
+            arguments.root,
+            arguments.record,
+            arguments.json,
+        )
 
     raise AssertionError(f"Unhandled command: {arguments.command}")
 
@@ -296,6 +354,9 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     try:
         return _run_command(arguments)
+    except ResolutionNotFoundError as error:
+        print(f"dbmgr: {error}", file=sys.stderr)
+        return EXIT_NOT_FOUND
     except PublicationConflictError as error:
         print(f"dbmgr: {error}", file=sys.stderr)
         return EXIT_PUBLICATION_CONFLICT
@@ -307,6 +368,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         LockfileLoadError,
         DefinitionValidationError,
         LockfileValidationError,
+        ResolutionValidationError,
         SpecificationValidationError,
         StorageValidationError,
         ValueError,

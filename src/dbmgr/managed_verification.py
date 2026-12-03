@@ -86,18 +86,12 @@ def _check_inventory(
     )
 
 
-def verify_managed_artifact(
+def load_managed_manifest(
     root: str | Path,
     artifact_id: str,
-) -> ManagedVerificationResult:
-    """Fully verify a managed artifact without modifying files or using the network.
+) -> tuple[Path, dict[str, object]]:
+    """Load a managed manifest without inspecting or hashing output data."""
 
-    Integrity is checked against the recorded manifest, not against an
-    authenticated publisher. Runtime compatibility and builder execution are
-    not established. The caller must prevent concurrent modifications.
-    """
-
-    # Validate the ID before accessing the filesystem.
     artifact_directory(root, artifact_id)
     root_path = Path(root)
     if ".." in root_path.parts:
@@ -124,6 +118,21 @@ def verify_managed_artifact(
     for name in ("stage.json", "receipt.json"):
         _check_metadata(artifact_path / name, required=False)
 
+    return artifact_path, manifest
+
+
+def verify_managed_artifact(
+    root: str | Path,
+    artifact_id: str,
+) -> ManagedVerificationResult:
+    """Fully verify a managed artifact without modifying files or using the network.
+
+    Integrity is checked against the recorded manifest, not against an
+    authenticated publisher. Runtime compatibility and builder execution are
+    not established. The caller must prevent concurrent modifications.
+    """
+
+    artifact_path, manifest = load_managed_manifest(root, artifact_id)
     specification = cast(dict[str, object], manifest["specification"])
     inventory = _verify_output_directory(
         artifact_path,
