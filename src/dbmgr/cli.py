@@ -1,4 +1,4 @@
-"""Command-line interface for dbmgr validation, identity, and staging."""
+"""Command-line interface for validation, identity, staging, and verification."""
 
 import argparse
 import json
@@ -22,6 +22,7 @@ from dbmgr.specification import (
     validate_source_specification,
 )
 from dbmgr.storage import StorageValidationError, create_stage
+from dbmgr.verification import VerificationError, verify_stage
 
 EXIT_SUCCESS = 0
 EXIT_INVALID_INPUT = 2
@@ -34,7 +35,10 @@ EXIT_IO_FAILURE = 6
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="dbmgr",
-        description="Validate artifacts and lockfiles, calculate IDs, and stage artifacts.",
+        description=(
+            "Validate artifacts and lockfiles, calculate IDs, stage artifacts, "
+            "and verify staged outputs."
+        ),
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
@@ -84,6 +88,17 @@ def _build_parser() -> argparse.ArgumentParser:
     stage_parser.add_argument("--artifact", required=True, help="locked artifact ID")
     stage_parser.add_argument("--root", required=True, help="installation root")
     stage_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="emit machine-readable JSON",
+    )
+
+    verify_stage_parser = subparsers.add_parser(
+        "verify-stage",
+        help="verify staged artifact outputs",
+    )
+    verify_stage_parser.add_argument("--stage", required=True, help="staging workspace")
+    verify_stage_parser.add_argument(
         "--json",
         action="store_true",
         help="emit machine-readable JSON",
@@ -165,6 +180,26 @@ def _stage_command(lock: str, artifact: str, root: str, as_json: bool) -> int:
     return EXIT_SUCCESS
 
 
+def _verify_stage_command(stage: str, as_json: bool) -> int:
+    result = verify_stage(stage)
+    inventory_payload = [
+        {"path": entry.path, "size": entry.size, "sha256": entry.sha256}
+        for entry in result.inventory
+    ]
+    _emit_success(
+        {
+            "artifact_id": result.artifact_id,
+            "path": str(result.path),
+            "content_digest": result.content_digest,
+            "inventory": inventory_payload,
+            "verification_level": "full",
+        },
+        f"Verified stage: {result.path}",
+        as_json,
+    )
+    return EXIT_SUCCESS
+
+
 def _run_command(arguments: argparse.Namespace) -> int:
     if arguments.command == "validate-definition":
         return _validate_definition_command(arguments.definition, arguments.json)
@@ -176,6 +211,8 @@ def _run_command(arguments: argparse.Namespace) -> int:
         return _stage_command(
             arguments.lock, arguments.artifact, arguments.root, arguments.json
         )
+    if arguments.command == "verify-stage":
+        return _verify_stage_command(arguments.stage, arguments.json)
 
     raise AssertionError(f"Unhandled command: {arguments.command}")
 
@@ -188,6 +225,9 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     try:
         return _run_command(arguments)
+    except VerificationError as error:
+        print(f"dbmgr: {error}", file=sys.stderr)
+        return EXIT_VERIFICATION_FAILURE
     except (
         DefinitionLoadError,
         LockfileLoadError,
