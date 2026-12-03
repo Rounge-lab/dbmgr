@@ -1,4 +1,4 @@
-"""Command-line interface for validation, identity, staging, and verification."""
+"""Command-line interface for validation, identity, staging, and publication."""
 
 import argparse
 import json
@@ -16,6 +16,7 @@ from dbmgr.loading import (
     load_lockfile,
 )
 from dbmgr.lockfile import LockfileValidationError
+from dbmgr.publication import PublicationConflictError, publish_stage
 from dbmgr.specification import (
     SpecificationValidationError,
     validate_index_specification,
@@ -37,7 +38,7 @@ def _build_parser() -> argparse.ArgumentParser:
         prog="dbmgr",
         description=(
             "Validate artifacts and lockfiles, calculate IDs, stage artifacts, "
-            "and verify staged outputs."
+            "verify staged outputs, and publish artifacts."
         ),
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -99,6 +100,17 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     verify_stage_parser.add_argument("--stage", required=True, help="staging workspace")
     verify_stage_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="emit machine-readable JSON",
+    )
+
+    publish_parser = subparsers.add_parser(
+        "publish",
+        help="verify and publish a staged artifact",
+    )
+    publish_parser.add_argument("--stage", required=True, help="staging workspace")
+    publish_parser.add_argument(
         "--json",
         action="store_true",
         help="emit machine-readable JSON",
@@ -200,6 +212,22 @@ def _verify_stage_command(stage: str, as_json: bool) -> int:
     return EXIT_SUCCESS
 
 
+def _publish_command(stage: str, as_json: bool) -> int:
+    result = publish_stage(stage)
+    path = str(result.path)
+    _emit_success(
+        {
+            "artifact_id": result.artifact_id,
+            "path": path,
+            "content_digest": result.content_digest,
+            "status": result.status,
+        },
+        path,
+        as_json,
+    )
+    return EXIT_SUCCESS
+
+
 def _run_command(arguments: argparse.Namespace) -> int:
     if arguments.command == "validate-definition":
         return _validate_definition_command(arguments.definition, arguments.json)
@@ -213,6 +241,8 @@ def _run_command(arguments: argparse.Namespace) -> int:
         )
     if arguments.command == "verify-stage":
         return _verify_stage_command(arguments.stage, arguments.json)
+    if arguments.command == "publish":
+        return _publish_command(arguments.stage, arguments.json)
 
     raise AssertionError(f"Unhandled command: {arguments.command}")
 
@@ -225,6 +255,9 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     try:
         return _run_command(arguments)
+    except PublicationConflictError as error:
+        print(f"dbmgr: {error}", file=sys.stderr)
+        return EXIT_PUBLICATION_CONFLICT
     except VerificationError as error:
         print(f"dbmgr: {error}", file=sys.stderr)
         return EXIT_VERIFICATION_FAILURE
