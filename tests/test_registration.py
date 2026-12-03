@@ -178,7 +178,9 @@ def test_destination_inside_data_root(
     lockfile, source_id, directory, _ = source
     before = _snapshot(directory)
     with pytest.raises(StorageValidationError):
-        register_external_artifact(lockfile, source_id, directory, directory / "out.json")
+        register_external_artifact(
+            lockfile, source_id, directory, directory / "out.json"
+        )
     assert _snapshot(directory) == before
 
 

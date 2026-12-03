@@ -619,7 +619,10 @@ def test_register_json_output(
     manifest = tmp_path.resolve() / "registered.json"
     catalog_bytes = catalog.read_bytes()
 
-    assert main([*_register_arguments(lock, source_id, directory, manifest), "--json"]) == 0
+    assert (
+        main([*_register_arguments(lock, source_id, directory, manifest), "--json"])
+        == 0
+    )
 
     captured = capsys.readouterr()
     payload = json.loads(captured.out)
@@ -639,7 +642,10 @@ def test_register_json_output(
             "manifest": str(manifest),
         },
     }
-    assert captured.out == json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n"
+    assert (
+        captured.out
+        == json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n"
+    )
     assert captured.err == ""
     assert catalog.read_bytes() == catalog_bytes
 

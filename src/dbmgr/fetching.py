@@ -43,14 +43,14 @@ class FetchResult:
     files: tuple[FetchedFile, ...]
 
 
-class _MirrorFailure(Exception):
+class _MirrorFailureError(Exception):
     def __init__(self, reason: str, *, checksum_mismatch: bool = False) -> None:
         super().__init__(reason)
         self.reason = reason
         self.checksum_mismatch = checksum_mismatch
 
 
-class _UnsafeRedirect(Exception):
+class _UnsafeRedirectError(Exception):
     pass
 
 
@@ -80,8 +80,8 @@ class _SafeRedirectHandler(HTTPRedirectHandler):
             try:
                 target = urljoin(req.full_url, location)
                 _validate_acquisition_url(target, "$.redirect", ValueError)
-            except (TypeError, ValueError):
-                raise _UnsafeRedirect from None
+            except TypeError, ValueError:
+                raise _UnsafeRedirectError from None
         return super().http_error_302(req, fp, code, msg, headers)
 
     http_error_301 = http_error_302
@@ -171,19 +171,19 @@ def _existing_file(stage: Path, relative: str, expected: str) -> FetchedFile | N
 def _open_response(opener: OpenerDirector, url: str) -> _Response:
     try:
         return cast(_Response, opener.open(url, timeout=_TIMEOUT))
-    except _UnsafeRedirect:
-        raise _MirrorFailure("unsafe redirect") from None
+    except _UnsafeRedirectError:
+        raise _MirrorFailureError("unsafe redirect") from None
     except HTTPError as error:
-        raise _MirrorFailure(f"HTTP status {error.code}") from None
-    except (URLError, http.client.HTTPException, OSError, ValueError):
-        raise _MirrorFailure("transfer failure") from None
+        raise _MirrorFailureError(f"HTTP status {error.code}") from None
+    except URLError, http.client.HTTPException, OSError, ValueError:
+        raise _MirrorFailureError("transfer failure") from None
 
 
 def _read_chunk(response: _Response) -> bytes:
     try:
         return response.read(_CHUNK_SIZE)
-    except (http.client.HTTPException, OSError, ValueError):
-        raise _MirrorFailure("transfer failure") from None
+    except http.client.HTTPException, OSError, ValueError:
+        raise _MirrorFailureError("transfer failure") from None
 
 
 def _content_length(response: _Response) -> int | None:
@@ -219,7 +219,7 @@ def _download(
                 digest.update(chunk)
                 size += len(chunk)
             if expected_size is not None and size != expected_size:
-                raise _MirrorFailure("transfer failure")
+                raise _MirrorFailureError("transfer failure")
         finally:
             response.close()
     return size, digest.hexdigest()
@@ -239,7 +239,7 @@ def _transfer_mirror(
     try:
         size, actual = _download(opener, url, temporary, descriptor)
         if actual != expected:
-            raise _MirrorFailure("checksum mismatch", checksum_mismatch=True)
+            raise _MirrorFailureError("checksum mismatch", checksum_mismatch=True)
 
         checked_parent = _destination_parent(stage, relative, create=False)
         if checked_parent is None:
@@ -274,7 +274,7 @@ def _fetch_missing(
     for index, url in enumerate(urls, start=1):
         try:
             return _transfer_mirror(opener, stage, relative, expected, url)
-        except _MirrorFailure as error:
+        except _MirrorFailureError as error:
             reasons.append(f"mirror {index}: {error.reason}")
             mismatch = mismatch or error.checksum_mismatch
 
