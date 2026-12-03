@@ -1,12 +1,12 @@
 # dbmgr
 
 `dbmgr` validates pipeline artifact definitions and lockfiles, calculates stable
-IDs for exact artifact specifications, creates staging workspaces, and verifies
-staged outputs.
+IDs for exact artifact specifications, creates staging workspaces, verifies
+staged outputs, and publishes managed artifacts.
 
 ## CLI
 
-The current CLI supports five offline operations:
+The current CLI supports six offline operations:
 
 ```bash
 dbmgr validate-definition databases/example-source.yaml
@@ -14,6 +14,7 @@ dbmgr validate-lock databases.lock.yaml
 dbmgr artifact-id resolved-source-specification.yaml
 dbmgr stage --lock databases.lock.yaml --artifact "$ARTIFACT_ID" --root /work/dbmgr
 dbmgr verify-stage --stage "$STAGE"
+dbmgr publish --stage "$STAGE"
 ```
 
 Definitions and specifications may be YAML (`.yaml` or `.yml`) or JSON
@@ -29,6 +30,7 @@ dbmgr artifact-id resolved-source-specification.yaml --json
 dbmgr stage --lock databases.lock.yaml --artifact "$ARTIFACT_ID" \
   --root /work/dbmgr --json
 dbmgr verify-stage --stage "$STAGE" --json
+dbmgr publish --stage "$STAGE" --json
 ```
 
 The `artifact-id` command prints the ID by itself by default, making it
@@ -56,9 +58,9 @@ With `--json`, it prints an object containing only `artifact_id` and `path`.
 Multiple staging attempts for the same artifact get separate workspaces, even
 if a final artifact already exists.
 
-Staging beneath `.staging` establishes the intended layout, but same-filesystem
-publication must still be checked when publication is implemented. Fetching,
-publication, and cleanup are not implemented yet.
+Fetching and cleanup are not implemented yet. Failed or competing stages are
+retained for inspection; remove them manually only after ensuring that no
+operation is using them.
 
 ### Staged-output verification
 
@@ -78,11 +80,51 @@ not modify staging data concurrently. JSON output contains `artifact_id`,
 `path`, `content_digest`, `inventory`, and `verification_level`, which is
 `"full"`. Each inventory entry contains `path`, `size`, and `sha256`.
 
-The Python implementation can construct and validate manifests containing the
-exact specification and artifact ID, a sorted file inventory and content digest,
-and the declared tool path. Manifests record declared specifications and
-verified file checksums; they do not prove how a builder was invoked. Manifest
-creation and validation do not write files.
+### Publication
+
+After the workflow has written the declared outputs, publish the stage:
+
+```bash
+dbmgr verify-stage --stage "$STAGE"
+PUBLISHED=$(dbmgr publish --stage "$STAGE")
+```
+
+`publish` verifies the stage again, writes a manifest and receipt, and renames
+the stage into the managed artifact layout. By default, it prints only the
+absolute published artifact directory and a newline. This is the artifact
+directory, not necessarily the tool-ready path declared in the specification.
+Publication requires the stage and final destination to be on the same
+filesystem.
+
+Use JSON output to distinguish a new publication from an identical artifact
+that was already published:
+
+```bash
+dbmgr publish --stage "$STAGE" --json
+```
+
+The JSON object contains `artifact_id`, `path`, `content_digest`, and `status`.
+The status is `published` or `already_published`. An identical competing stage
+is retained. If an existing artifact has different outputs, a malformed
+manifest, or corrupted data, publication fails with a conflict and retains the
+new stage. Failed publication also retains the stage; if metadata rollback
+fails, inspect and repair the stage before retrying.
+
+Publication uses permanent per-artifact advisory lock files. Administrators
+must test locking semantics on their shared filesystem and configure appropriate
+ownership, permissions, and quotas. Locks coordinate cooperating publishers
+only. Administrators must prevent uncoordinated changes to the publication
+namespace: portable `os.rename` is not universally a no-replace operation.
+The package does not enforce filesystem-level immutability.
+
+Verification and publication are not race-free snapshots. Workflows must not
+modify a stage throughout publication, including while it waits for the lock.
+Manifests record declared specifications and verified file checksums; they do not
+prove how a builder was invoked. Checksums establish integrity relative to
+recorded values, not publisher authenticity.
+
+Managed-artifact resolution and standalone verification are not implemented
+yet.
 
 These commands do not access the network.
 
@@ -94,7 +136,7 @@ These commands do not access the network.
 | `2` | Invalid input, parse error, or validation failure. |
 | `3` | A requested file was not found. |
 | `4` | Staged-output verification failure. |
-| `5` | Publication conflict. Reserved for publication operations. |
+| `5` | Publication conflict. |
 | `6` | Other input/output error. |
 
 ## Development
