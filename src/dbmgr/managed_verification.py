@@ -121,18 +121,12 @@ def load_managed_manifest(
     return artifact_path, manifest
 
 
-def verify_managed_artifact(
-    root: str | Path,
-    artifact_id: str,
-) -> ManagedVerificationResult:
-    """Fully verify a managed artifact without modifying files or using the network.
+def verify_manifest_outputs(
+    artifact_path: Path,
+    manifest: dict[str, object],
+) -> tuple[tuple[FileInventoryEntry, ...], str]:
+    """Verify output data against an already validated manifest."""
 
-    Integrity is checked against the recorded manifest, not against an
-    authenticated publisher. Runtime compatibility and builder execution are
-    not established. The caller must prevent concurrent modifications.
-    """
-
-    artifact_path, manifest = load_managed_manifest(root, artifact_id)
     specification = cast(dict[str, object], manifest["specification"])
     inventory = _verify_output_directory(
         artifact_path,
@@ -147,6 +141,23 @@ def verify_managed_artifact(
         raise VerificationError(
             f"{artifact_path}: content digest differs from manifest"
         )
+
+    return inventory, content_digest
+
+
+def verify_managed_artifact(
+    root: str | Path,
+    artifact_id: str,
+) -> ManagedVerificationResult:
+    """Fully verify a managed artifact without modifying files or using the network.
+
+    Integrity is checked against the recorded manifest, not against an
+    authenticated publisher. Runtime compatibility and builder execution are
+    not established. The caller must prevent concurrent modifications.
+    """
+
+    artifact_path, manifest = load_managed_manifest(root, artifact_id)
+    inventory, content_digest = verify_manifest_outputs(artifact_path, manifest)
 
     return ManagedVerificationResult(
         artifact_id=artifact_id,

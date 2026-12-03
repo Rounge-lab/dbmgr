@@ -1,4 +1,4 @@
-"""Command-line interface for validation, staging, verification, and resolution."""
+"""Command-line interface for validation, staging, publication, and verification."""
 
 import argparse
 import json
@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from dbmgr.definition import DefinitionValidationError
+from dbmgr.external_verification import verify_external_artifact
 from dbmgr.identity import artifact_id
 from dbmgr.loading import (
     CatalogLoadError,
@@ -138,6 +139,29 @@ def _build_parser() -> argparse.ArgumentParser:
         help="hash and verify all output files",
     )
     verify_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="emit machine-readable JSON",
+    )
+
+    verify_external_parser = subparsers.add_parser(
+        "verify-external",
+        help="fully verify an external artifact",
+    )
+    verify_external_parser.add_argument(
+        "--directory", required=True, help="external artifact data root"
+    )
+    verify_external_parser.add_argument(
+        "--manifest", required=True, help="external artifact manifest"
+    )
+    verify_external_parser.add_argument("--artifact", required=True, help="artifact ID")
+    verify_external_parser.add_argument(
+        "--full",
+        action="store_true",
+        required=True,
+        help="hash and verify all output files",
+    )
+    verify_external_parser.add_argument(
         "--json",
         action="store_true",
         help="emit machine-readable JSON",
@@ -324,6 +348,30 @@ def _verify_command(root: str, artifact: str, as_json: bool) -> int:
     return EXIT_SUCCESS
 
 
+def _verify_external_command(
+    directory: str, manifest: str, artifact: str, as_json: bool
+) -> int:
+    result = verify_external_artifact(directory, manifest, artifact)
+    inventory_payload = [
+        {"path": entry.path, "size": entry.size, "sha256": entry.sha256}
+        for entry in result.inventory
+    ]
+    _emit_success(
+        {
+            "artifact_id": result.artifact_id,
+            "path": str(result.path),
+            "manifest_path": str(result.manifest_path),
+            "content_digest": result.content_digest,
+            "inventory": inventory_payload,
+            "source_type": result.source_type,
+            "verification_level": result.verification_level,
+        },
+        f"Verified external artifact: {result.path}",
+        as_json,
+    )
+    return EXIT_SUCCESS
+
+
 def _resolve_command(
     lock: str,
     requirement: str,
@@ -332,7 +380,9 @@ def _resolve_command(
     record_path: str | None,
     as_json: bool,
 ) -> int:
-    result = Resolver(lockfile=lock, roots=roots, catalogs=catalogs).resolve(requirement)
+    result = Resolver(lockfile=lock, roots=roots, catalogs=catalogs).resolve(
+        requirement
+    )
     record = resolution_record(result)
     if record_path is not None:
         serialized = json.dumps(
@@ -411,6 +461,13 @@ def _run_command(arguments: argparse.Namespace) -> int:
         return _publish_command(arguments.stage, arguments.json)
     if arguments.command == "verify":
         return _verify_command(arguments.root, arguments.artifact, arguments.json)
+    if arguments.command == "verify-external":
+        return _verify_external_command(
+            arguments.directory,
+            arguments.manifest,
+            arguments.artifact,
+            arguments.json,
+        )
     if arguments.command == "resolve":
         return _resolve_command(
             arguments.lock,

@@ -9,13 +9,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, cast
 
-from dbmgr.loading import _parse_document, load_catalog, load_lockfile
-from dbmgr.managed_verification import (
-    _check_directory_path,
-    _check_metadata,
-    load_managed_manifest,
-)
-from dbmgr.manifest import ManifestValidationError, validate_manifest
+from dbmgr.external_verification import load_external_manifest
+from dbmgr.loading import load_catalog, load_lockfile
+from dbmgr.managed_verification import load_managed_manifest
 from dbmgr.storage import artifact_directory
 from dbmgr.verification import VerificationError, _check_declared_outputs
 
@@ -83,7 +79,9 @@ def _validated_paths(
     result: list[Path] = []
     for value in paths:
         if not isinstance(value, (str, Path)):
-            raise ResolutionValidationError(f"each {label} entry must be a string or Path")
+            raise ResolutionValidationError(
+                f"each {label} entry must be a string or Path"
+            )
         if isinstance(value, str) and (not value or "\x00" in value):
             raise ResolutionValidationError(
                 f"{label} entry must be nonempty and contain no NUL"
@@ -97,30 +95,6 @@ def _validated_paths(
             )
         result.append(path.absolute())
     return tuple(result)
-
-
-def _load_external_manifest(
-    root: Path,
-    manifest_path: Path,
-    artifact_id: str,
-) -> dict[str, object]:
-    """Load an external manifest without hashing or following artifact symlinks."""
-
-    _check_directory_path(root)
-    _check_directory_path(manifest_path.parent)
-    _check_metadata(manifest_path, required=True)
-    try:
-        parsed = _parse_document(manifest_path, ManifestValidationError)
-        validate_manifest(parsed)
-    except ManifestValidationError as error:
-        raise VerificationError(f"{manifest_path}: {error}") from error
-
-    manifest = cast(dict[str, object], parsed)
-    if manifest["artifact_id"] != artifact_id:
-        raise VerificationError(
-            f"{manifest_path}: artifact ID does not match requested ID {artifact_id}"
-        )
-    return manifest
 
 
 def _candidate_result(
@@ -236,7 +210,7 @@ class Resolver:
                     location = Path(entry["root"])
                     manifest_path = Path(entry["manifest"])
                     try:
-                        manifest = _load_external_manifest(
+                        manifest = load_external_manifest(
                             location, manifest_path, candidate
                         )
                         result = _candidate_result(
