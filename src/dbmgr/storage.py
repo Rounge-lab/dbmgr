@@ -1,8 +1,8 @@
 """Managed artifact paths and creation of staging workspaces.
 
 Staging is created beneath the installation root's ``.staging`` directory to
-establish the intended layout. Same-filesystem publication must still be checked
-when publication is implemented.
+establish the intended layout. Publication checks that staging and the final destination reside on the same
+filesystem.
 """
 
 import json

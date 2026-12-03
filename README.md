@@ -205,10 +205,27 @@ for rejection in explanation.rejections:
 candidate resolves. Invalid configuration and unknown requirements still raise
 validation errors.
 
+### Site catalogs
+
+`dbmgr.catalog.validate_catalog` validates catalog objects, and
+`dbmgr.loading.load_catalog` loads YAML or JSON using the strict shared parser.
+Each entry declares an exact artifact ID, an absolute data root, and an
+absolute manifest path. Entry order is preserved, and multiple locations may be
+listed for one ID.
+
+```python
+from dbmgr.loading import load_catalog
+
+catalog = load_catalog("site-catalog.yaml")
+```
+
+Loading does not inspect files, verify data, or establish compatibility.
+Catalog-backed resolution and external registration remain unimplemented.
+
 ### Remaining operations
 
-Site catalogs, fetching, bundles, preflight, and cleanup are not yet
-implemented.
+Catalog-backed resolution and external registration, fetching, bundles,
+preflight, and cleanup are not yet implemented.
 
 These commands do not access the network.
 
