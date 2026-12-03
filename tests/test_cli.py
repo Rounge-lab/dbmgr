@@ -86,9 +86,10 @@ def test_stage_json(
     assert payload["artifact_id"] == source_id
     assert Path(payload["path"]).is_dir()
     assert Path(payload["path"]).parent == root / ".staging"
-    assert captured.out == json.dumps(
-        payload, sort_keys=True, separators=(",", ":")
-    ) + "\n"
+    assert (
+        captured.out
+        == json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n"
+    )
     assert captured.err == ""
 
 

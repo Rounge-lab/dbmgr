@@ -1,11 +1,14 @@
 lint-cmd: "pixi run lint-fix"
-auto-lint: true
+auto-lint: false
 test-cmd: "pixi run test"
-auto-test: true
+auto-test: false
 
 architect: true
 dry-run: false
 attribute-author: true
 
+gitignore: false
+
 read:
-  .aider.context.md
+  - .aider.context.md
+  - pyproject.toml

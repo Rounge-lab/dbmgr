@@ -128,9 +128,11 @@ def test_stages_are_unique_absolute_and_preserve_metadata(
         "install_root": str(root),
         "acquisition": entry["acquisition"],
     }
-    assert text == json.dumps(
-        metadata, sort_keys=True, ensure_ascii=False, allow_nan=False
-    ) + "\n"
+    assert (
+        text
+        == json.dumps(metadata, sort_keys=True, ensure_ascii=False, allow_nan=False)
+        + "\n"
+    )
     assert source_lockfile == original
     assert list(first.path.iterdir()) == [metadata_path]
 
@@ -141,7 +143,9 @@ def test_acquisition_is_omitted_when_absent(
 ) -> None:
     del _entry(source_lockfile)["acquisition"]
     original = deepcopy(source_lockfile)
-    result = create_stage(source_lockfile, _source_id(source_lockfile), tmp_path / "root")
+    result = create_stage(
+        source_lockfile, _source_id(source_lockfile), tmp_path / "root"
+    )
 
     metadata = json.loads((result.path / "stage.json").read_text(encoding="utf-8"))
     assert metadata == {
@@ -239,6 +243,8 @@ def test_staging_does_not_access_network(
     monkeypatch.setattr("socket.create_connection", fail_if_network_is_used)
     monkeypatch.setattr("urllib.request.urlopen", fail_if_network_is_used)
 
-    result = create_stage(source_lockfile, _source_id(source_lockfile), tmp_path / "root")
+    result = create_stage(
+        source_lockfile, _source_id(source_lockfile), tmp_path / "root"
+    )
 
     assert result.path.is_dir()
