@@ -10,8 +10,9 @@ import os
 import stat
 import tempfile
 from dataclasses import dataclass
+from http.client import HTTPMessage
 from pathlib import Path
-from typing import Literal, Protocol, cast
+from typing import IO, Literal, Protocol, cast
 from urllib.error import HTTPError, URLError
 from urllib.parse import urljoin
 from urllib.request import HTTPRedirectHandler, OpenerDirector, Request, build_opener
@@ -55,7 +56,7 @@ class _UnsafeRedirectError(Exception):
 
 
 class _Response(Protocol):
-    headers: object
+    headers: HTTPMessage
 
     def read(self, size: int = -1) -> bytes: ...
 
@@ -66,16 +67,14 @@ class _SafeRedirectHandler(HTTPRedirectHandler):
     def http_error_302(
         self,
         req: Request,
-        fp: object,
+        fp: IO[bytes],
         code: int,
         msg: str,
-        headers: object,
+        headers: HTTPMessage,
     ) -> object:
         # Validate the raw Location before urllib's redirect handler can reject
         # a scheme or include the URL in an exception message.
-        location = None
-        if hasattr(headers, "get"):
-            location = headers.get("Location") or headers.get("URI")
+        location = headers.get("Location") or headers.get("URI")
         if location:
             try:
                 target = urljoin(req.full_url, location)
@@ -187,10 +186,7 @@ def _read_chunk(response: _Response) -> bytes:
 
 
 def _content_length(response: _Response) -> int | None:
-    headers = response.headers
-    if not hasattr(headers, "get"):
-        return None
-    value = headers.get("Content-Length")
+    value = response.headers.get("Content-Length")
     if isinstance(value, str) and value.isascii() and value.isdecimal():
         return int(value)
     return None
