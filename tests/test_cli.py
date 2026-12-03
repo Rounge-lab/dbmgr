@@ -10,6 +10,7 @@ from dbmgr import Resolver
 from dbmgr.cli import main
 from dbmgr.identity import artifact_id
 from dbmgr.loading import CatalogLoadError
+from dbmgr.manifest import validate_manifest
 from dbmgr.publication import publish_stage
 from dbmgr.resolution import ResolutionNotFoundError
 from dbmgr.storage import create_stage
@@ -573,3 +574,203 @@ def test_external_resolution_does_not_hash(
     monkeypatch.setattr("dbmgr.verification._hash_file", forbidden)
     (external / "data/source.txt").write_bytes(b"changed")
     assert Resolver(lock, [], [catalog]).resolve("source").source_type == "external"
+
+
+def _register_arguments(
+    lock: Path, artifact: str, directory: Path, manifest: Path
+) -> list[str]:
+    return [
+        "register",
+        "--lock",
+        str(lock),
+        "--artifact",
+        artifact,
+        "--directory",
+        str(directory),
+        "--manifest-out",
+        str(manifest),
+    ]
+
+
+def test_register_default_output(
+    tmp_path: Path,
+    external_source: tuple[Path, Path, Path, str, Path],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    lock, catalog, directory, source_id, _ = external_source
+    manifest = tmp_path.resolve() / "registered.json"
+    catalog_bytes = catalog.read_bytes()
+
+    assert main(_register_arguments(lock, source_id, directory, manifest)) == 0
+
+    captured = capsys.readouterr()
+    assert captured.out == f"{manifest}\n"
+    assert captured.err == ""
+    validate_manifest(json.loads(manifest.read_text(encoding="utf-8")))
+    assert catalog.read_bytes() == catalog_bytes
+
+
+def test_register_json_output(
+    tmp_path: Path,
+    external_source: tuple[Path, Path, Path, str, Path],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    lock, catalog, directory, source_id, _ = external_source
+    manifest = tmp_path.resolve() / "registered.json"
+    catalog_bytes = catalog.read_bytes()
+
+    assert main([*_register_arguments(lock, source_id, directory, manifest), "--json"]) == 0
+
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    manifest_data = json.loads(manifest.read_text(encoding="utf-8"))
+    validate_manifest(manifest_data)
+    assert payload == {
+        "schema_version": 1,
+        "artifact_id": source_id,
+        "directory": str(directory),
+        "manifest_path": str(manifest),
+        "content_digest": manifest_data["content_digest"],
+        "source_type": "external",
+        "verification_level": "full",
+        "catalog_entry": {
+            "id": source_id,
+            "root": str(directory),
+            "manifest": str(manifest),
+        },
+    }
+    assert captured.out == json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n"
+    assert captured.err == ""
+    assert catalog.read_bytes() == catalog_bytes
+
+
+def test_register_existing_manifest(
+    tmp_path: Path,
+    external_source: tuple[Path, Path, Path, str, Path],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    lock, _, directory, source_id, _ = external_source
+    manifest = tmp_path.resolve() / "external-manifest.json"
+    original = manifest.read_bytes()
+
+    assert main(_register_arguments(lock, source_id, directory, manifest)) == 6
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err
+    assert manifest.read_bytes() == original
+
+
+def test_register_unknown_artifact(
+    tmp_path: Path,
+    external_source: tuple[Path, Path, Path, str, Path],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    lock, _, directory, source_id, _ = external_source
+    missing_id = "sha256:" + "0" * 64
+    assert missing_id != source_id
+    manifest = tmp_path.resolve() / "registered.json"
+
+    assert main(_register_arguments(lock, missing_id, directory, manifest)) == 2
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err
+    assert not manifest.exists()
+
+
+def test_register_missing_lockfile(
+    tmp_path: Path,
+    external_source: tuple[Path, Path, Path, str, Path],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _, _, directory, source_id, _ = external_source
+    manifest = tmp_path.resolve() / "registered.json"
+
+    assert (
+        main(
+            _register_arguments(
+                tmp_path / "missing.json", source_id, directory, manifest
+            )
+        )
+        == 3
+    )
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err
+    assert not manifest.exists()
+
+
+@pytest.mark.parametrize("damage", ["missing", "checksum"])
+def test_register_verification_failure(
+    tmp_path: Path,
+    external_source: tuple[Path, Path, Path, str, Path],
+    damage: str,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    lock, _, directory, source_id, _ = external_source
+    output = directory / "data/source.txt"
+    if damage == "missing":
+        output.unlink()
+    else:
+        output.write_bytes(b"incorrect")
+    manifest = tmp_path.resolve() / "registered.json"
+
+    assert main(_register_arguments(lock, source_id, directory, manifest)) == 4
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err
+    assert not manifest.exists()
+
+
+def test_register_filesystem_error(
+    tmp_path: Path,
+    external_source: tuple[Path, Path, Path, str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    lock, _, directory, source_id, _ = external_source
+    manifest = tmp_path.resolve() / "registered.json"
+
+    def fail_registration(*args: object, **kwargs: object) -> None:
+        raise OSError("simulated filesystem failure")
+
+    monkeypatch.setattr("dbmgr.cli.register_external_artifact", fail_registration)
+
+    assert main(_register_arguments(lock, source_id, directory, manifest)) == 6
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "simulated filesystem failure" in captured.err
+    assert not manifest.exists()
+
+
+@pytest.mark.parametrize(
+    "omitted", ["--lock", "--artifact", "--directory", "--manifest-out"]
+)
+def test_register_requires_options(
+    omitted: str,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    options = {
+        "--lock": "lock.json",
+        "--artifact": "sha256:" + "a" * 64,
+        "--directory": "data",
+        "--manifest-out": "manifest.json",
+    }
+    arguments = [
+        item
+        for option, value in options.items()
+        if option != omitted
+        for item in (option, value)
+    ]
+    with pytest.raises(SystemExit) as error:
+        main(["register", *arguments])
+
+    captured = capsys.readouterr()
+    assert error.value.code == 2
+    assert captured.out == ""
+    assert "required" in captured.err
+    assert omitted in captured.err

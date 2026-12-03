@@ -1,4 +1,4 @@
-"""Command-line interface for validation, staging, publication, and verification."""
+"""Command-line interface for validation, staging, registration, and verification."""
 
 import argparse
 import json
@@ -21,6 +21,7 @@ from dbmgr.loading import (
 from dbmgr.lockfile import LockfileValidationError
 from dbmgr.managed_verification import verify_managed_artifact
 from dbmgr.publication import PublicationConflictError, publish_stage
+from dbmgr.registration import register_external_artifact, registration_record
 from dbmgr.resolution import (
     ResolutionNotFoundError,
     ResolutionValidationError,
@@ -48,7 +49,8 @@ def _build_parser() -> argparse.ArgumentParser:
         prog="dbmgr",
         description=(
             "Validate artifacts and lockfiles, calculate IDs, stage artifacts, "
-            "verify and publish artifacts, and resolve managed or external artifacts."
+            "verify, publish, and register artifacts, and resolve managed or "
+            "external artifacts."
         ),
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -162,6 +164,28 @@ def _build_parser() -> argparse.ArgumentParser:
         help="hash and verify all output files",
     )
     verify_external_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="emit machine-readable JSON",
+    )
+
+    register_parser = subparsers.add_parser(
+        "register",
+        help="verify existing data and create a manifest without updating catalogs",
+        description=(
+            "Verify existing external data and create a manifest without "
+            "creating or updating catalogs."
+        ),
+    )
+    register_parser.add_argument("--lock", required=True, help="lockfile YAML or JSON")
+    register_parser.add_argument("--artifact", required=True, help="locked artifact ID")
+    register_parser.add_argument(
+        "--directory", required=True, help="existing external data root"
+    )
+    register_parser.add_argument(
+        "--manifest-out", required=True, help="new JSON manifest outside the data root"
+    )
+    register_parser.add_argument(
         "--json",
         action="store_true",
         help="emit machine-readable JSON",
@@ -372,6 +396,19 @@ def _verify_external_command(
     return EXIT_SUCCESS
 
 
+def _register_command(
+    lock: str, artifact: str, directory: str, manifest_out: str, as_json: bool
+) -> int:
+    lockfile = load_lockfile(lock)
+    result = register_external_artifact(lockfile, artifact, directory, manifest_out)
+    _emit_success(
+        registration_record(result),
+        str(result.manifest_path),
+        as_json,
+    )
+    return EXIT_SUCCESS
+
+
 def _resolve_command(
     lock: str,
     requirement: str,
@@ -466,6 +503,14 @@ def _run_command(arguments: argparse.Namespace) -> int:
             arguments.directory,
             arguments.manifest,
             arguments.artifact,
+            arguments.json,
+        )
+    if arguments.command == "register":
+        return _register_command(
+            arguments.lock,
+            arguments.artifact,
+            arguments.directory,
+            arguments.manifest_out,
             arguments.json,
         )
     if arguments.command == "resolve":

@@ -7,7 +7,7 @@ catalog-backed external artifacts.
 
 ## CLI
 
-The current CLI supports nine offline operations:
+The current CLI supports eleven offline operations:
 
 ```bash
 dbmgr validate-definition databases/example-source.yaml
@@ -17,6 +17,11 @@ dbmgr stage --lock databases.lock.yaml --artifact "$ARTIFACT_ID" --root /work/db
 dbmgr verify-stage --stage "$STAGE"
 dbmgr publish --stage "$STAGE"
 dbmgr verify --root /work/dbmgr --artifact "$ARTIFACT_ID" --full
+dbmgr verify-external --directory /legacy/references/example \
+  --manifest /etc/dbmgr/manifests/example.json --artifact "$ARTIFACT_ID" --full
+dbmgr register --lock databases.lock.yaml --artifact "$ARTIFACT_ID" \
+  --directory /legacy/references/example \
+  --manifest-out /etc/dbmgr/manifests/example.json
 dbmgr resolve --lock databases.lock.yaml --requirement source \
   --root /shared/dbmgr --root /work/dbmgr --catalog /etc/dbmgr/catalog.yaml
 dbmgr explain --lock databases.lock.yaml --requirement source \
@@ -38,6 +43,11 @@ dbmgr stage --lock databases.lock.yaml --artifact "$ARTIFACT_ID" \
 dbmgr verify-stage --stage "$STAGE" --json
 dbmgr publish --stage "$STAGE" --json
 dbmgr verify --root /work/dbmgr --artifact "$ARTIFACT_ID" --full --json
+dbmgr verify-external --directory /legacy/references/example \
+  --manifest /etc/dbmgr/manifests/example.json --artifact "$ARTIFACT_ID" --full --json
+dbmgr register --lock databases.lock.yaml --artifact "$ARTIFACT_ID" \
+  --directory /legacy/references/example \
+  --manifest-out /etc/dbmgr/manifests/example.json --json
 dbmgr resolve --lock databases.lock.yaml --requirement source \
   --root /shared/dbmgr --json --record run-resolution.json
 dbmgr explain --lock databases.lock.yaml --requirement source \
@@ -155,6 +165,17 @@ recorded manifest, not publisher authenticity, runtime compatibility, or
 builder execution. It is not a race-free snapshot: artifacts must not be
 modified during verification.
 
+### External-artifact verification
+
+`verify-external --full` validates the external manifest and artifact ID, checks
+required outputs and the declared tool path, and hashes the output files. It
+compares the inventory and content digest against the manifest. Verification is
+read-only and offline; the data must not change during verification.
+
+JSON output contains `artifact_id`, `path`, `manifest_path`, `content_digest`,
+`inventory`, `source_type` (`"external"`), and `verification_level` (`"full"`).
+Inventory entries contain `path`, `size`, and `sha256`.
+
 ### Artifact resolution
 
 `resolve` searches the lockfile's acceptable exact artifact IDs in their listed
@@ -169,10 +190,10 @@ index, although their specifications must be present in the lockfile.
 
 Resolution validates manifests, locked specifications, and declared path types
 without hashing output bytes. Use `verify --full` for a full integrity check of
-a managed artifact. Full external verification is not implemented. External
-artifacts may change independently of their manifests. All nonempty constraint
-mappings currently fail closed. If no candidate resolves, rejection reasons
-are reported for the searched locations.
+a managed artifact or `verify-external --full` for an external artifact.
+External artifacts may change independently of their manifests. All nonempty
+constraint mappings currently fail closed. If no candidate resolves, rejection
+reasons are reported for the searched locations.
 
 An optional `--record` writes a JSON resolution record. Record files are created
 exclusively; existing files are never overwritten. The record identifies the
@@ -233,12 +254,33 @@ Catalogs are loaded and validated when a resolver is constructed. An invalid or
 unreadable catalog fails configuration; an invalid individual artifact location
 is reported as a candidate rejection and resolution continues. Catalogs provide
 locations, not compatibility assertions. Loading a catalog alone does not
-inspect its files or verify data. External registration is not yet implemented.
+inspect its files or verify data.
+
+### External registration
+
+`register` fully hashes and verifies existing outputs against the locked
+specification and creates an external manifest. It does not move or modify the
+data. The manifest must be a new `.json` file outside the data root, and its
+parent directory must already exist. Existing destinations are never
+overwritten.
+
+By default, stdout contains only the absolute manifest path and a newline.
+JSON output is the `registration_record()` object, including a catalog-ready
+entry. Catalogs are never created or updated automatically; administrators
+must insert the returned entry manually.
+
+Root-level `stage.json`, `manifest.json`, and `receipt.json` are excluded from
+the output inventory; nested files with those names are included. Data must
+remain unchanged throughout registration. Write failures trigger manifest
+rollback; if rollback fails, a partial manifest may remain and requires
+inspection.
+
+Checksums establish integrity relative to recorded values, not publisher
+authenticity or proof of builder execution.
 
 ### Remaining operations
 
-External registration and full external verification, fetching, bundles,
-preflight, and cleanup are not yet implemented.
+Fetching, bundles, preflight, and cleanup are not yet implemented.
 
 These commands do not access the network.
 
