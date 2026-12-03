@@ -431,11 +431,12 @@ def test_symlink_root_metadata(source_external: ExternalFixture, name: str) -> N
 
 
 def test_fifo_output(source_external: ExternalFixture) -> None:
-    if not hasattr(os, "mkfifo"):
+    mkfifo = getattr(os, "mkfifo", None)
+    if not callable(mkfifo):
         pytest.skip("FIFO creation is unavailable")
     path = source_external.root / "data/fifo"
     try:
-        os.mkfifo(path)
+        mkfifo(path)
     except (OSError, NotImplementedError) as error:
         pytest.skip(f"FIFO creation unavailable: {error}")
     with pytest.raises(VerificationError):
