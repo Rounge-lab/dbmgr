@@ -320,7 +320,7 @@ def test_offline_missing_file(
     stage = _create_source_stage(tmp_path.resolve() / "root", {"data/source": b"ok"})
     _forbid_network(monkeypatch)
 
-    with pytest.raises(FileNotFoundError, match="data/source.*offline"):
+    with pytest.raises(FileError, match="data/source.*offline"):
         fetch_stage(stage, offline=True)
 
     assert not (stage / "data").exists()
@@ -554,7 +554,7 @@ def test_publication_metadata_rejected(
     if is_directory:
         path.mkdir()
     else:
-        path.write_bytes b""  # placeholder
+        path.write_bytes(b"")
     _forbid_network(monkeypatch)
 
     with pytest.raises(VerificationError):
@@ -830,3 +830,4 @@ def test_cleanup_failure_preserves_original_cause(
     assert len(retained) == 1
     retained[0].unlink()
     _assert_no_temporary_files(stage)
+```‌`
