@@ -177,9 +177,16 @@ def validate_storage_specification_paths(specification: dict[str, object]) -> No
         )
 
 
-def _load_metadata(stage: Path) -> tuple[str, dict[str, object]]:
-    _check_stage_directory(stage)
-    metadata_path = stage / "stage.json"
+def load_stage_metadata(stage: str | Path) -> dict[str, object]:
+    """Load and validate all metadata for a staging directory.
+
+    Filesystem errors propagate. Validation errors include the metadata filename
+    where applicable.
+    """
+
+    stage_path = Path(stage).absolute()
+    _check_stage_directory(stage_path)
+    metadata_path = stage_path / "stage.json"
     _check_metadata_file(metadata_path)
     parsed = _parse_document(metadata_path, StorageValidationError)
     try:
@@ -189,7 +196,7 @@ def _load_metadata(stage: Path) -> tuple[str, dict[str, object]]:
     except StorageValidationError as error:
         raise StorageValidationError(f"{metadata_path}: {error}") from error
 
-    return cast(str, metadata["artifact_id"]), specification
+    return metadata
 
 
 def _check_declared_path(stage: Path, relative: str, expected_type: str) -> None:
@@ -274,7 +281,10 @@ def _check_utf8_path(relative: str) -> None:
 
 
 def _walk_outputs(
-    stage: Path, directory: Path, inventory: list[FileInventoryEntry]
+    stage: Path,
+    directory: Path,
+    inventory: list[FileInventoryEntry],
+    excluded_root_names: frozenset[str],
 ) -> None:
     for child in directory.iterdir():
         relative = child.relative_to(stage).as_posix()
@@ -282,13 +292,13 @@ def _walk_outputs(
         mode = child.lstat().st_mode
 
         if directory == stage:
-            if child.name == "stage.json":
+            if child.name in excluded_root_names:
                 continue
-            if child.name in {"manifest.json", "receipt.json"}:
+            if child.name in _RESERVED_ROOT_NAMES:
                 raise VerificationError(f"{relative}: reserved root metadata name")
 
         if stat.S_ISDIR(mode):
-            _walk_outputs(stage, child, inventory)
+            _walk_outputs(stage, child, inventory, excluded_root_names)
         elif stat.S_ISREG(mode):
             inventory.append(_hash_file(child, relative))
         else:
@@ -313,6 +323,21 @@ def _check_source_files(
             raise VerificationError(
                 f"{path}: checksum mismatch: expected {expected}, actual {entry.sha256}"
             )
+
+
+def _verify_output_directory(
+    directory: Path,
+    specification: dict[str, object],
+    excluded_root_names: frozenset[str],
+) -> tuple[FileInventoryEntry, ...]:
+    """Verify declared outputs and return the sorted, checksummed inventory."""
+
+    _check_declared_outputs(directory, specification)
+    entries: list[FileInventoryEntry] = []
+    _walk_outputs(directory, directory, entries, excluded_root_names)
+    inventory = tuple(sorted(entries, key=lambda entry: entry.path))
+    _check_source_files(specification, inventory)
+    return inventory
 
 
 def inventory_content_digest(inventory: tuple[FileInventoryEntry, ...]) -> str:
@@ -346,13 +371,12 @@ def verify_stage(stage: str | Path) -> StageVerificationResult:
     """
 
     stage_path = Path(stage).absolute()
-    recorded_id, specification = _load_metadata(stage_path)
-    _check_declared_outputs(stage_path, specification)
-
-    entries: list[FileInventoryEntry] = []
-    _walk_outputs(stage_path, stage_path, entries)
-    inventory = tuple(sorted(entries, key=lambda entry: entry.path))
-    _check_source_files(specification, inventory)
+    metadata = load_stage_metadata(stage_path)
+    recorded_id = cast(str, metadata["artifact_id"])
+    specification = cast(dict[str, object], metadata["specification"])
+    inventory = _verify_output_directory(
+        stage_path, specification, frozenset({"stage.json"})
+    )
 
     return StageVerificationResult(
         artifact_id=recorded_id,
