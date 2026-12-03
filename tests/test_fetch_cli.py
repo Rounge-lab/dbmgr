@@ -100,7 +100,10 @@ def test_fetch_json_output(
     captured = capsys.readouterr()
     expected = _expected_record(stage, source_id, b"source fixture\n", "existing")
     assert json.loads(captured.out) == expected
-    assert captured.out == json.dumps(expected, sort_keys=True, separators=(",", ":")) + "\n"
+    assert (
+        captured.out
+        == json.dumps(expected, sort_keys=True, separators=(",", ":")) + "\n"
+    )
     assert captured.err == ""
     _assert_stage_metadata_unchanged(stage, metadata)
 
@@ -299,7 +302,10 @@ def test_fetch_cli_download(
     if as_json:
         expected = _expected_record(stage, source_id, contents, "downloaded")
         assert json.loads(captured.out) == expected
-        assert captured.out == json.dumps(expected, sort_keys=True, separators=(",", ":")) + "\n"
+        assert (
+            captured.out
+            == json.dumps(expected, sort_keys=True, separators=(",", ":")) + "\n"
+        )
     else:
         assert captured.out == f"{stage}\n"
     _assert_stage_metadata_unchanged(stage, metadata)

@@ -506,7 +506,7 @@ def _explain_command(
     return EXIT_SUCCESS if result is not None else EXIT_NOT_FOUND
 
 
-def _run_command(arguments: argparse.Namespace) -> int:
+def _run_command(arguments: argparse.Namespace) -> int:  # noqa: C901
     if arguments.command == "validate-definition":
         return _validate_definition_command(arguments.definition, arguments.json)
     if arguments.command == "validate-lock":
