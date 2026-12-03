@@ -2,11 +2,11 @@
 
 `dbmgr` validates pipeline artifact definitions and lockfiles, calculates stable
 IDs for exact artifact specifications, creates staging workspaces, verifies
-staged outputs, and publishes managed artifacts.
+staged outputs, publishes managed artifacts, and resolves managed artifacts.
 
 ## CLI
 
-The current CLI supports seven offline operations:
+The current CLI supports eight offline operations:
 
 ```bash
 dbmgr validate-definition databases/example-source.yaml
@@ -16,6 +16,8 @@ dbmgr stage --lock databases.lock.yaml --artifact "$ARTIFACT_ID" --root /work/db
 dbmgr verify-stage --stage "$STAGE"
 dbmgr publish --stage "$STAGE"
 dbmgr verify --root /work/dbmgr --artifact "$ARTIFACT_ID" --full
+dbmgr resolve --lock databases.lock.yaml --requirement source \
+  --root /shared/dbmgr --root /work/dbmgr
 ```
 
 Definitions and specifications may be YAML (`.yaml` or `.yml`) or JSON
@@ -33,6 +35,8 @@ dbmgr stage --lock databases.lock.yaml --artifact "$ARTIFACT_ID" \
 dbmgr verify-stage --stage "$STAGE" --json
 dbmgr publish --stage "$STAGE" --json
 dbmgr verify --root /work/dbmgr --artifact "$ARTIFACT_ID" --full --json
+dbmgr resolve --lock databases.lock.yaml --requirement source \
+  --root /shared/dbmgr --json --record run-resolution.json
 ```
 
 The `artifact-id` command prints the ID by itself by default, making it
@@ -146,7 +150,44 @@ recorded manifest, not publisher authenticity, runtime compatibility, or
 builder execution. It is not a race-free snapshot: artifacts must not be
 modified during verification.
 
-Managed-artifact resolution is not implemented yet.
+### Managed-artifact resolution
+
+`resolve` searches the lockfile's acceptable exact artifact IDs in their listed
+order. Candidate preference takes precedence over root order; root order breaks
+ties for the same ID. Matching uses exact IDs, not names or versions.
+
+The returned path is tool-ready and may be a prefix that does not exist as a
+standalone entry. An index's inputs need not be installed to resolve an existing
+index, although their specifications must be present in the lockfile.
+
+Resolution validates manifests and declared path types without hashing output
+bytes. Use `verify --full` for a full integrity check. All nonempty constraint
+mappings currently fail closed. If no candidate resolves, rejection reasons
+are reported for the searched locations.
+
+An optional `--record` writes a JSON resolution record. Record files are created
+exclusively; existing files are never overwritten. Resolution is offline and
+does not install or build artifacts. It is not a race-free snapshot.
+
+The Python API uses the same resolver:
+
+```python
+from dbmgr import Resolver
+
+resolver = Resolver(
+    lockfile="databases.lock.yaml",
+    roots=["/shared/dbmgr", "/work/dbmgr"],
+)
+result = resolver.resolve("source")
+print(result.path)
+print(result.artifact_id)
+print(result.content_digest)
+```
+
+### Remaining operations
+
+Site catalogs, `explain`, fetching, bundles, preflight, and cleanup are not yet
+implemented.
 
 These commands do not access the network.
 
@@ -156,7 +197,7 @@ These commands do not access the network.
 |---:|---|
 | `0` | Command succeeded. |
 | `2` | Invalid input, parse error, or validation failure. |
-| `3` | A requested file was not found. |
+| `3` | A requested file was not found, or no acceptable installed artifact was found. |
 | `4` | Artifact output or manifest verification failure. |
 | `5` | Publication conflict. |
 | `6` | Other input/output error. |
