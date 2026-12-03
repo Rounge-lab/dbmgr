@@ -148,9 +148,7 @@ def test_symlink_directory_component_is_rejected(tmp_path: Path) -> None:
             pytest.fail("symlink directory must not be accepted")
 
 
-def test_open_error_propagates(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_open_error_propagates(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     def fail_open(*args: object, **kwargs: object) -> int:
         raise PermissionError("simulated open failure")
 

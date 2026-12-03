@@ -363,7 +363,9 @@ def test_loads_catalog_and_preserves_entry_order(tmp_path: Path, filename: str) 
 def test_loads_empty_catalog(tmp_path: Path, filename: str) -> None:
     path = tmp_path / filename
     catalog: dict[str, object] = {"schema_version": 1, "artifacts": []}
-    contents = json.dumps(catalog) if path.suffix == ".json" else yaml.safe_dump(catalog)
+    contents = (
+        json.dumps(catalog) if path.suffix == ".json" else yaml.safe_dump(catalog)
+    )
     path.write_text(contents, encoding="utf-8")
 
     assert load_catalog(path) == catalog
@@ -399,11 +401,7 @@ def test_rejects_duplicate_catalog_entry_keys(
 def test_rejects_catalog_yaml_merge_keys(tmp_path: Path) -> None:
     path = tmp_path / "merge-catalog.yaml"
     path.write_text(
-        "schema_version: 1\n"
-        "artifacts:\n"
-        "  - &entry\n"
-        "    id: first\n"
-        "  - <<: *entry\n",
+        "schema_version: 1\nartifacts:\n  - &entry\n    id: first\n  - <<: *entry\n",
         encoding="utf-8",
     )
 

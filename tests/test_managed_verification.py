@@ -140,9 +140,7 @@ def test_invalid_manifest(
 
 
 @pytest.mark.parametrize("failure", ["changed", "missing", "extra"])
-def test_invalid_output(
-    published_source: tuple[Path, str, Path], failure: str
-) -> None:
+def test_invalid_output(published_source: tuple[Path, str, Path], failure: str) -> None:
     root, selected_id, path = published_source
     output = path / "data/source.txt"
     if failure == "changed":
@@ -161,13 +159,25 @@ def test_verify_cli(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     root, selected_id, path = published_source
-    assert main(["verify", "--root", str(root), "--artifact", selected_id, "--full"]) == 0
+    assert (
+        main(["verify", "--root", str(root), "--artifact", selected_id, "--full"]) == 0
+    )
     captured = capsys.readouterr()
     assert captured.out == f"Verified artifact: {path}\n"
     assert captured.err == ""
 
     assert (
-        main(["verify", "--root", str(root), "--artifact", selected_id, "--full", "--json"])
+        main(
+            [
+                "verify",
+                "--root",
+                str(root),
+                "--artifact",
+                selected_id,
+                "--full",
+                "--json",
+            ]
+        )
         == 0
     )
     captured = capsys.readouterr()
@@ -182,6 +192,11 @@ def test_verify_cli(
     assert payload["artifact_id"] == selected_id
     assert payload["path"] == str(path)
     assert payload["verification_level"] == "full"
-    assert all(set(entry) == {"path", "size", "sha256"} for entry in payload["inventory"])
-    assert captured.out == json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n"
+    assert all(
+        set(entry) == {"path", "size", "sha256"} for entry in payload["inventory"]
+    )
+    assert (
+        captured.out
+        == json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n"
+    )
     assert captured.err == ""

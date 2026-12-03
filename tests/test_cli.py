@@ -542,17 +542,20 @@ def test_invalid_catalog_is_configuration_error(
     catalog.write_text('{"schema_version":1,"schema_version":1}', encoding="utf-8")
     with pytest.raises(CatalogLoadError):
         Resolver(lock, [], [catalog])
-    assert main(
-        [
-            "resolve",
-            "--lock",
-            str(lock),
-            "--requirement",
-            "source",
-            "--catalog",
-            str(catalog),
-        ]
-    ) == 2
+    assert (
+        main(
+            [
+                "resolve",
+                "--lock",
+                str(lock),
+                "--requirement",
+                "source",
+                "--catalog",
+                str(catalog),
+            ]
+        )
+        == 2
+    )
     captured = capsys.readouterr()
     assert captured.out == ""
     assert captured.err

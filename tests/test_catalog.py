@@ -86,7 +86,7 @@ def test_equivalent_mapping_key_order(tmp_path: Path) -> None:
         ("id-syntax", "$.artifacts[0].id"),
     ],
 )
-def test_rejects_invalid_structure(
+def test_rejects_invalid_structure(  # noqa: C901
     tmp_path: Path,
     case: str,
     field_path: str,

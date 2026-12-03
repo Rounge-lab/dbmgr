@@ -11,7 +11,7 @@ import json
 import os
 import stat
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal, cast
 
@@ -173,7 +173,7 @@ def _write_and_rename(
     receipt: dict[str, object] = {
         "schema_version": 1,
         "operation": "published",
-        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "timestamp": datetime.now(UTC).isoformat(),
         "package_version": __version__,
         "verification": {"level": "full", "content_digest": content_digest},
     }
@@ -228,7 +228,9 @@ def publish_stage(stage: str | Path) -> PublicationResult:
             )
             status: Literal["published", "already_published"] = "published"
         else:
-            _check_existing_destination(destination, stage_path, manifest, specification)
+            _check_existing_destination(
+                destination, stage_path, manifest, specification
+            )
             status = "already_published"
 
     return PublicationResult(

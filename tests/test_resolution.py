@@ -436,9 +436,13 @@ def test_constraints_fail_closed_and_allow_fallback(tmp_path: Path) -> None:
     with pytest.raises(ResolutionNotFoundError) as caught:
         Resolver(lock, [root]).resolve("fixture")
 
-    assert "unsupported constraint keys: index_format" in caught.value.rejections[0].reason
+    assert (
+        "unsupported constraint keys: index_format" in caught.value.rejections[0].reason
+    )
 
-    locked = make_lockfile([source, constrained, fallback], [constrained_id, fallback_id])
+    locked = make_lockfile(
+        [source, constrained, fallback], [constrained_id, fallback_id]
+    )
     install_artifact(locked, fallback_id, root)
     write_lockfile(lock, locked)
     assert Resolver(lock, [root]).resolve("fixture").artifact_id == fallback_id
