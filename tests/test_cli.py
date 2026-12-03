@@ -1,3 +1,4 @@
+import hashlib
 import json
 from pathlib import Path
 
@@ -5,6 +6,7 @@ import pytest
 
 from dbmgr.cli import main
 from dbmgr.identity import artifact_id
+from dbmgr.storage import create_stage
 
 
 @pytest.fixture
@@ -187,6 +189,170 @@ def test_stage_requires_options(
 ) -> None:
     with pytest.raises(SystemExit) as error:
         main(["stage", *arguments])
+
+    captured = capsys.readouterr()
+    assert error.value.code == 2
+    assert captured.out == ""
+    assert "required" in captured.err
+
+
+@pytest.fixture
+def source_stage(tmp_path: Path) -> tuple[Path, str]:
+    contents = b"source fixture\n"
+    specification: dict[str, object] = {
+        "schema_version": 1,
+        "kind": "source",
+        "name": "source",
+        "release": "1",
+        "files": [
+            {
+                "path": "data/source.txt",
+                "sha256": hashlib.sha256(contents).hexdigest(),
+                "checksum_origin": "upstream",
+            }
+        ],
+        "outputs": {
+            "tool_path": {"path": "data", "type": "directory"},
+            "required": [{"path": "data/source.txt", "type": "file"}],
+        },
+    }
+    source_id = artifact_id(specification)
+    lockfile: dict[str, object] = {
+        "schema_version": 1,
+        "artifacts": {source_id: {"specification": specification}},
+        "requirements": {"source": {"acceptable": [source_id]}},
+    }
+    stage = create_stage(lockfile, source_id, tmp_path.resolve() / "root").path
+    (stage / "data").mkdir()
+    (stage / "data/source.txt").write_bytes(contents)
+    return stage, source_id
+
+
+def test_verify_stage_output(
+    source_stage: tuple[Path, str],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    stage, _ = source_stage
+
+    status = main(["verify-stage", "--stage", str(stage)])
+
+    captured = capsys.readouterr()
+    assert status == 0
+    assert stage.is_absolute()
+    assert captured.out == f"Verified stage: {stage}\n"
+    assert captured.err == ""
+
+
+def test_verify_stage_json(
+    source_stage: tuple[Path, str],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    stage, source_id = source_stage
+
+    status = main(["verify-stage", "--stage", str(stage), "--json"])
+
+    captured = capsys.readouterr()
+    assert status == 0
+    payload = json.loads(captured.out)
+    assert set(payload) == {
+        "artifact_id",
+        "path",
+        "content_digest",
+        "inventory",
+        "verification_level",
+    }
+    assert payload["artifact_id"] == source_id
+    assert payload["path"] == str(stage)
+    assert payload["verification_level"] == "full"
+    assert len(payload["inventory"]) == 1
+    for entry in payload["inventory"]:
+        assert set(entry) == {"path", "size", "sha256"}
+    assert (
+        captured.out
+        == json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n"
+    )
+    assert captured.err == ""
+
+
+@pytest.mark.parametrize("failure", ["missing", "checksum"])
+def test_verify_stage_output_failure(
+    source_stage: tuple[Path, str],
+    failure: str,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    stage, _ = source_stage
+    output = stage / "data/source.txt"
+    if failure == "missing":
+        output.unlink()
+    else:
+        output.write_bytes(b"incorrect")
+
+    status = main(["verify-stage", "--stage", str(stage)])
+
+    captured = capsys.readouterr()
+    assert status == 4
+    assert captured.out == ""
+    assert captured.err
+
+
+def test_verify_stage_malformed_metadata(
+    source_stage: tuple[Path, str],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    stage, _ = source_stage
+    (stage / "stage.json").write_text("{", encoding="utf-8")
+
+    status = main(["verify-stage", "--stage", str(stage)])
+
+    captured = capsys.readouterr()
+    assert status == 2
+    assert captured.out == ""
+    assert captured.err
+
+
+@pytest.mark.parametrize("missing", ["stage", "metadata"])
+def test_verify_stage_not_found(
+    source_stage: tuple[Path, str],
+    missing: str,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    stage, _ = source_stage
+    if missing == "stage":
+        stage = stage.parent / "missing"
+    else:
+        (stage / "stage.json").unlink()
+
+    status = main(["verify-stage", "--stage", str(stage)])
+
+    captured = capsys.readouterr()
+    assert status == 3
+    assert captured.out == ""
+    assert captured.err
+
+
+def test_verify_stage_filesystem_error(
+    source_stage: tuple[Path, str],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    stage, _ = source_stage
+
+    def fail_verification(*args: object, **kwargs: object) -> None:
+        raise OSError("simulated filesystem failure")
+
+    monkeypatch.setattr("dbmgr.cli.verify_stage", fail_verification)
+
+    status = main(["verify-stage", "--stage", str(stage)])
+
+    captured = capsys.readouterr()
+    assert status == 6
+    assert captured.out == ""
+    assert "simulated filesystem failure" in captured.err
+
+
+def test_verify_stage_requires_stage(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as error:
+        main(["verify-stage"])
 
     captured = capsys.readouterr()
     assert error.value.code == 2
