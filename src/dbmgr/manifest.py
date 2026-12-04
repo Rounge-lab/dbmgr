@@ -5,13 +5,13 @@ from typing import cast
 
 from dbmgr.identity import artifact_id, canonical_specification_bytes
 from dbmgr.specification import (
-    _SHA256_PATTERN,
     SpecificationValidationError,
     _validate_path,
     validate_index_specification,
     validate_source_specification,
 )
 from dbmgr.storage import StorageValidationError
+from dbmgr.validation import validate_sha256
 from dbmgr.verification import (
     FileInventoryEntry,
     StageVerificationResult,
@@ -100,11 +100,11 @@ def _validate_inventory_entry(value: object, index: int) -> FileInventoryEntry:
             f"{field_path}.size: must be a nonnegative integer"
         )
 
-    checksum = entry["sha256"]
-    if not isinstance(checksum, str) or not _SHA256_PATTERN.fullmatch(checksum):
-        raise ManifestValidationError(
-            f"{field_path}.sha256: must be 64 lowercase hexadecimal characters"
-        )
+    checksum = validate_sha256(
+        entry["sha256"],
+        f"{field_path}.sha256",
+        ManifestValidationError,
+    )
 
     return FileInventoryEntry(path, size, checksum)
 
