@@ -1,6 +1,6 @@
 import pytest
 
-from dbmgr.validation import validate_http_url, validate_relative_path
+from dbmgr.validation import validate_http_url, validate_relative_path, validate_sha256
 
 
 class SharedValidationError(ValueError):
@@ -12,9 +12,9 @@ class SharedValidationError(ValueError):
     ["file", "data/file.gz", "data-name/file_1.2", "dátá/file"],
 )
 def test_valid_relative_paths(path: str) -> None:
-    assert validate_relative_path(path, "$.downloads[0].path", SharedValidationError) == (
-        path
-    )
+    assert validate_relative_path(
+        path, "$.downloads[0].path", SharedValidationError
+    ) == (path)
 
 
 @pytest.mark.parametrize(
@@ -100,5 +100,51 @@ def test_relative_path_uses_requested_exception_type(
 def test_url_uses_requested_exception_type(error_type: type[ValueError]) -> None:
     with pytest.raises(error_type) as exc:
         validate_http_url("ftp://example.org/file", "$.downloads[0].url", error_type)
+
+    assert type(exc.value) is error_type
+
+
+@pytest.mark.parametrize(
+    "checksum",
+    ["0" * 64, "a" * 64, "0123456789abcdef" * 4],
+)
+def test_valid_sha256(checksum: str) -> None:
+    assert (
+        validate_sha256(checksum, "$.downloads[0].sha256", SharedValidationError)
+        == checksum
+    )
+
+
+@pytest.mark.parametrize(
+    "checksum",
+    [
+        None,
+        1,
+        True,
+        b"a" * 64,
+        "",
+        "a" * 63,
+        "a" * 65,
+        "A" * 64,
+        "g" * 64,
+        "a" * 64 + "\n",
+        " " + "a" * 64,
+        "é" * 64,
+    ],
+)
+def test_invalid_sha256(checksum: object) -> None:
+    with pytest.raises(SharedValidationError) as exc:
+        validate_sha256(checksum, "$.downloads[0].sha256", SharedValidationError)
+
+    assert (
+        str(exc.value)
+        == "$.downloads[0].sha256: must be 64 lowercase hexadecimal characters"
+    )
+
+
+@pytest.mark.parametrize("error_type", [ValueError, SharedValidationError])
+def test_sha256_uses_requested_exception_type(error_type: type[ValueError]) -> None:
+    with pytest.raises(error_type) as exc:
+        validate_sha256("invalid", "$.downloads[0].sha256", error_type)
 
     assert type(exc.value) is error_type

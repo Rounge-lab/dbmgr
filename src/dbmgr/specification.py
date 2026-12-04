@@ -5,14 +5,13 @@ from collections.abc import Mapping, Set
 from typing import NoReturn, cast
 
 from dbmgr.identity import canonical_specification_bytes
-from dbmgr.validation import validate_http_url, validate_relative_path
+from dbmgr.validation import validate_http_url, validate_relative_path, validate_sha256
 
 
 class SpecificationValidationError(ValueError):
     """Raised when an artifact specification does not match its schema."""
 
 
-_SHA256_PATTERN = re.compile(r"[0-9a-f]{64}\Z")
 _ARTIFACT_ID_PATTERN = re.compile(r"sha256:[0-9a-f]{64}\Z")
 
 
@@ -96,12 +95,11 @@ def _validate_source_files(files: object) -> None:
             _fail(f"{field_path}.path", "duplicates a previous file path")
         seen_file_paths.add(file_path)
 
-        checksum = entry["sha256"]
-        if not isinstance(checksum, str) or not _SHA256_PATTERN.fullmatch(checksum):
-            _fail(
-                f"{field_path}.sha256",
-                "must be 64 lowercase hexadecimal characters",
-            )
+        validate_sha256(
+            entry["sha256"],
+            f"{field_path}.sha256",
+            SpecificationValidationError,
+        )
 
         checksum_origin = entry["checksum_origin"]
         if checksum_origin not in ("upstream", "local"):

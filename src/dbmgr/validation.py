@@ -1,10 +1,11 @@
-"""Shared validation helpers for relative paths and HTTP(S) URLs."""
+"""Shared validation helpers for relative paths, HTTP(S) URLs, and SHA-256 checksums."""
 
 import re
 from typing import NoReturn
 from urllib.parse import urlsplit
 
 _WINDOWS_DRIVE_PATTERN = re.compile(r"[A-Za-z]:")
+_SHA256_PATTERN = re.compile(r"[0-9a-f]{64}\Z")
 
 
 def validate_relative_path(
@@ -65,3 +66,14 @@ def validate_http_url(
         fail("must be an absolute HTTP(S) URL")
     if parsed.username is not None or parsed.password is not None:
         fail("must not contain embedded credentials")
+
+
+def validate_sha256(
+    value: object,
+    field_path: str,
+    error_type: type[ValueError],
+) -> str:
+    if not isinstance(value, str) or not _SHA256_PATTERN.fullmatch(value):
+        raise error_type(f"{field_path}: must be 64 lowercase hexadecimal characters")
+
+    return value
