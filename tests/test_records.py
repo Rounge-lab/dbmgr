@@ -134,9 +134,7 @@ def test_missing_parent_is_not_created(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("ancestor", [False, True])
-def test_symlink_parent_or_ancestor_is_rejected(
-    tmp_path: Path, ancestor: bool
-) -> None:
+def test_symlink_parent_or_ancestor_is_rejected(tmp_path: Path, ancestor: bool) -> None:
     real = tmp_path / "real"
     real.mkdir()
     (real / "child").mkdir()
@@ -249,10 +247,10 @@ def test_cleanup_failure_before_publication_reports_temporary(
 
     real_unlink = Path.unlink
 
-    def fail_temporary_unlink(path: Path, *args: object, **kwargs: object) -> None:
+    def fail_temporary_unlink(path: Path, missing_ok: bool = False) -> None:
         if path.name.startswith(".dbmgr-record-"):
             raise PermissionError("cleanup denied")
-        real_unlink(path, *args, **kwargs)
+        real_unlink(path, missing_ok=missing_ok)
 
     monkeypatch.setattr("dbmgr.records.os.link", fail_link)
     monkeypatch.setattr(Path, "unlink", fail_temporary_unlink)
@@ -272,10 +270,10 @@ def test_cleanup_failure_after_publication_keeps_record(
 ) -> None:
     real_unlink = Path.unlink
 
-    def fail_temporary_unlink(path: Path, *args: object, **kwargs: object) -> None:
+    def fail_temporary_unlink(path: Path, missing_ok: bool = False) -> None:
         if path.name.startswith(".dbmgr-record-"):
             raise PermissionError("cleanup denied")
-        real_unlink(path, *args, **kwargs)
+        real_unlink(path, missing_ok=missing_ok)
 
     monkeypatch.setattr(Path, "unlink", fail_temporary_unlink)
     target = tmp_path / "record.json"
