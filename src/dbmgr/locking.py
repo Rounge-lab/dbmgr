@@ -14,37 +14,23 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
+from dbmgr.filesystem import (
+    _create_directory_path as _filesystem_create_directory_path,
+)
+from dbmgr.filesystem import (
+    _require_directory as _filesystem_require_directory,
+)
 from dbmgr.storage import StorageValidationError, _artifact_hex
 
 _RETRY_DELAY_SECONDS = 0.05
 
 
 def _require_directory(path: Path) -> None:
-    mode = path.lstat().st_mode
-    if not stat.S_ISDIR(mode):
-        raise StorageValidationError(f"{path}: expected a nonsymlink directory")
+    _filesystem_require_directory(path, error_type=StorageValidationError)
 
 
 def _create_directory_path(path: Path) -> None:
-    """Create missing components and reject symlinks or nondirectories."""
-
-    absolute = path.absolute()
-    if ".." in absolute.parts:
-        raise StorageValidationError(f"{path}: traversal components are not allowed")
-
-    current = Path(absolute.anchor)
-    _require_directory(current)
-    for component in absolute.parts[1:]:
-        current = current / component
-        try:
-            _require_directory(current)
-        except FileNotFoundError:
-            try:
-                current.mkdir()
-            except FileExistsError:
-                # Another publisher may have created the component.
-                pass
-            _require_directory(current)
+    _filesystem_create_directory_path(path, error_type=StorageValidationError)
 
 
 def _check_existing_lock_file(path: Path) -> None:
