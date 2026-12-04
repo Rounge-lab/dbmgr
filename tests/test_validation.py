@@ -1,10 +1,67 @@
 import pytest
 
-from dbmgr.validation import validate_http_url, validate_relative_path, validate_sha256
+from dbmgr.validation import (
+    validate_http_url,
+    validate_name_or_version,
+    validate_relative_path,
+    validate_sha256,
+)
 
 
 class SharedValidationError(ValueError):
     pass
+
+
+@pytest.mark.parametrize("field_path", ["$.name", "$.version"])
+@pytest.mark.parametrize(
+    "value",
+    ["a", "Z", "0", "refseq-viral-fasta", "1.1", "v1_2", "A.b-c_0"],
+)
+def test_valid_name_or_version(value: str, field_path: str) -> None:
+    assert validate_name_or_version(value, field_path, SharedValidationError) == value
+
+
+@pytest.mark.parametrize("field_path", ["$.name", "$.version"])
+@pytest.mark.parametrize(
+    "value",
+    [
+        None,
+        1,
+        True,
+        b"release",
+        "",
+        ".",
+        "..",
+        ".hidden",
+        "-name",
+        "_name",
+        "a/b",
+        r"a\b",
+        "a:b",
+        "a b",
+        "a\n",
+        "a\x00",
+        "é",
+        "a\ud800",
+    ],
+)
+def test_invalid_name_or_version(value: object, field_path: str) -> None:
+    with pytest.raises(SharedValidationError) as exc:
+        validate_name_or_version(value, field_path, SharedValidationError)
+
+    assert str(exc.value) == (
+        f"{field_path}: must match [A-Za-z0-9][A-Za-z0-9._-]*"
+    )
+
+
+@pytest.mark.parametrize("error_type", [ValueError, SharedValidationError])
+def test_name_or_version_uses_requested_exception_type(
+    error_type: type[ValueError],
+) -> None:
+    with pytest.raises(error_type) as exc:
+        validate_name_or_version("../name", "$.name", error_type)
+
+    assert type(exc.value) is error_type
 
 
 @pytest.mark.parametrize(
@@ -34,6 +91,8 @@ def test_valid_relative_paths(path: str) -> None:
         "C:/data/file",
         "C:data/file",
         "data/\x00file",
+        "data/\ud800file",
+        "data/\udfff",
     ],
 )
 def test_invalid_relative_paths(path: object) -> None:
@@ -43,12 +102,22 @@ def test_invalid_relative_paths(path: object) -> None:
     assert str(exc.value).startswith("$.downloads[0].path:")
 
 
+def test_relative_path_rejects_invalid_utf8() -> None:
+    with pytest.raises(SharedValidationError) as exc:
+        validate_relative_path(
+            "data/\ud800file", "$.downloads[0].path", SharedValidationError
+        )
+
+    assert str(exc.value) == "$.downloads[0].path: must be valid UTF-8"
+
+
 @pytest.mark.parametrize(
     "url",
     [
         "http://example.org/file",
         "https://example.org:8443/file?download=1",
         "https://[::1]:8080/file",
+        "https://example.org/dátá",
     ],
 )
 def test_valid_urls(url: str) -> None:
@@ -70,7 +139,11 @@ def test_valid_urls(url: str) -> None:
         "https://example.org/a b",
         "https://example.org/a\nb",
         "https://example.org/a\x00b",
+        "https://example.org/a\x7fb",
+        "https://example.org/a\x80b",
+        "https://example.org/a\x9fb",
         "https://user:password@example.org/file",
+        "https://user@example.org/file",
     ],
 )
 def test_invalid_urls(url: object) -> None:
@@ -84,6 +157,8 @@ def test_invalid_urls(url: object) -> None:
     if url == "https://user:password@example.org/file":
         assert "user" not in message
         assert "password" not in message
+    if url == "https://user@example.org/file":
+        assert "user" not in message
 
 
 @pytest.mark.parametrize("error_type", [ValueError, SharedValidationError])
