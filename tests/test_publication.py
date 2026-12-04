@@ -7,13 +7,14 @@ from typing import Any, cast
 
 import pytest
 
+import dbmgr.publication as publication
 from dbmgr import __version__
 from dbmgr.cli import main
 from dbmgr.identity import artifact_id
 from dbmgr.manifest import validate_manifest
 from dbmgr.publication import PublicationConflictError, publish_stage
 from dbmgr.storage import StorageValidationError, artifact_directory, create_stage
-from dbmgr.verification import VerificationError
+from dbmgr.verification import FileInventoryEntry, VerificationError
 
 CONTENTS = b"source fixture\n"
 
@@ -229,6 +230,65 @@ def test_identical_stage_is_retained(
         for path in second.rglob("*")
         if path.is_file()
     } == before
+
+
+def test_existing_manifest_is_fully_verified(
+    tmp_path: Path,
+    source_lockfile: dict[str, object],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = tmp_path.resolve() / "root"
+    first = make_stage(root, source_lockfile)
+    published = publish_stage(first)
+    second = make_stage(root, source_lockfile)
+    manifest = json.loads(
+        (published.path / "manifest.json").read_text(encoding="utf-8")
+    )
+    calls: list[tuple[Path, dict[str, object]]] = []
+    original = publication.verify_manifest_outputs
+
+    def record_verification(
+        path: Path, existing: dict[str, object]
+    ) -> tuple[tuple[FileInventoryEntry, ...], str]:
+        calls.append((path, existing))
+        return original(path, existing)
+
+    monkeypatch.setattr(publication, "verify_manifest_outputs", record_verification)
+
+    result = publish_stage(second)
+
+    assert calls == [(published.path, manifest)]
+    assert result.status == "already_published"
+    assert second.is_dir()
+
+
+def test_existing_verification_precedes_manifest_comparison(
+    tmp_path: Path,
+    source_lockfile: dict[str, object],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = tmp_path.resolve() / "root"
+    first = make_stage(root, source_lockfile)
+    published = publish_stage(first)
+    second = make_stage(root, source_lockfile)
+    (second / "data/extra").write_bytes(b"extra")
+    manifest = json.loads(
+        (published.path / "manifest.json").read_text(encoding="utf-8")
+    )
+    calls: list[tuple[Path, dict[str, object]]] = []
+
+    def fail_verification(path: Path, existing: dict[str, object]) -> None:
+        calls.append((path, existing))
+        raise VerificationError("existing verification reached")
+
+    monkeypatch.setattr(publication, "verify_manifest_outputs", fail_verification)
+
+    with pytest.raises(PublicationConflictError, match="existing verification reached"):
+        publish_stage(second)
+
+    assert calls == [(published.path, manifest)]
+    assert second.is_dir()
+    assert not (published.path / "data/extra").exists()
 
 
 def test_extra_file_conflicts(

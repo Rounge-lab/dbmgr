@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, cast
 
+from dbmgr.filesystem import _require_directory
 from dbmgr.loading import _parse_document
 from dbmgr.manifest import ManifestValidationError, validate_manifest
 from dbmgr.storage import StorageValidationError, artifact_directory
@@ -36,9 +37,7 @@ def _check_directory_path(path: Path) -> None:
     for component in (None, *path.parts[1:]):
         if component is not None:
             current = current / component
-        mode = current.lstat().st_mode
-        if not stat.S_ISDIR(mode):
-            raise VerificationError(f"{current}: expected a nonsymlink directory")
+        _require_directory(current, error_type=VerificationError)
 
 
 def _check_metadata(path: Path, *, required: bool) -> None:

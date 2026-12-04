@@ -154,6 +154,18 @@ def test_invalid_output(published_source: tuple[Path, str, Path], failure: str) 
         verify_managed_artifact(root, selected_id)
 
 
+def test_same_size_corruption_is_detected(
+    published_source: tuple[Path, str, Path],
+) -> None:
+    root, selected_id, path = published_source
+    output = path / "data/source.txt"
+    output.write_bytes(b"x" * len(CONTENTS))
+
+    assert output.stat().st_size == len(CONTENTS)
+    with pytest.raises(VerificationError):
+        verify_managed_artifact(root, selected_id)
+
+
 def test_verify_cli(
     published_source: tuple[Path, str, Path],
     capsys: pytest.CaptureFixture[str],

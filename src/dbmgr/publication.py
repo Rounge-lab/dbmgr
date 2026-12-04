@@ -18,12 +18,11 @@ from typing import Literal, cast
 from dbmgr import __version__
 from dbmgr.loading import _parse_document
 from dbmgr.locking import _create_directory_path, artifact_publication_lock
+from dbmgr.managed_verification import verify_manifest_outputs
 from dbmgr.manifest import ManifestValidationError, create_manifest, validate_manifest
 from dbmgr.storage import StorageValidationError, artifact_directory
 from dbmgr.verification import (
-    FileInventoryEntry,
     VerificationError,
-    _verify_output_directory,
     load_stage_metadata,
     verify_stage,
 )
@@ -88,20 +87,10 @@ def _require_regular_metadata(path: Path, *, optional: bool) -> None:
         raise VerificationError(f"{path}: metadata must be a regular nonsymlink file")
 
 
-def _inventory_payload(
-    inventory: tuple[FileInventoryEntry, ...],
-) -> list[dict[str, object]]:
-    return [
-        {"path": entry.path, "size": entry.size, "sha256": entry.sha256}
-        for entry in inventory
-    ]
-
-
 def _check_existing_destination(
     destination: Path,
     stage: Path,
     proposed: dict[str, object],
-    specification: dict[str, object],
 ) -> None:
     try:
         if not stat.S_ISDIR(destination.lstat().st_mode):
@@ -113,20 +102,14 @@ def _check_existing_destination(
         validate_manifest(parsed)
         existing = cast(dict[str, object], parsed)
 
-        for field in ("artifact_id", "specification", "inventory"):
-            if existing[field] != proposed[field]:
-                raise VerificationError(f"existing manifest {field} differs")
-
         for name in ("receipt.json", "stage.json"):
             _require_regular_metadata(destination / name, optional=True)
 
-        inventory = _verify_output_directory(
-            destination,
-            specification,
-            frozenset({"stage.json", "manifest.json", "receipt.json"}),
-        )
-        if _inventory_payload(inventory) != existing["inventory"]:
-            raise VerificationError("existing output inventory differs from manifest")
+        verify_manifest_outputs(destination, existing)
+
+        for field in ("artifact_id", "specification", "inventory"):
+            if existing[field] != proposed[field]:
+                raise VerificationError(f"existing manifest {field} differs")
     except (FileNotFoundError, ManifestValidationError, VerificationError) as error:
         raise _conflict(destination, stage, str(error)) from error
 
@@ -228,9 +211,7 @@ def publish_stage(stage: str | Path) -> PublicationResult:
             )
             status: Literal["published", "already_published"] = "published"
         else:
-            _check_existing_destination(
-                destination, stage_path, manifest, specification
-            )
+            _check_existing_destination(destination, stage_path, manifest)
             status = "already_published"
 
     return PublicationResult(
