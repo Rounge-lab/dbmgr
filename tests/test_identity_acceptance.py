@@ -7,7 +7,8 @@ from typing import Any
 import yaml
 
 from dbmgr.identity import artifact_id, canonical_specification_bytes
-from dbmgr.loading import load_definition
+from dbmgr.loading import _parse_document
+from dbmgr.specification import validate_source_specification
 
 
 def source_specification() -> dict[str, Any]:
@@ -60,7 +61,9 @@ def test_equivalent_yaml_and_json_specifications_have_same_id(
     yaml_path.write_text(yaml.safe_dump(specification), encoding="utf-8")
     json_path.write_text(json.dumps(specification), encoding="utf-8")
 
-    yaml_specification = load_definition(yaml_path)
-    json_specification = load_definition(json_path)
+    yaml_specification = _parse_document(yaml_path, ValueError)
+    json_specification = _parse_document(json_path, ValueError)
+    validate_source_specification(yaml_specification)
+    validate_source_specification(json_specification)
 
     assert artifact_id(yaml_specification) == artifact_id(json_specification)

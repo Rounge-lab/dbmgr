@@ -58,7 +58,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     validate_definition_parser = subparsers.add_parser(
         "validate-definition",
-        help="validate a source or index definition",
+        help="validate an artifact download declaration",
     )
     validate_definition_parser.add_argument(
         "definition", help="definition YAML or JSON"

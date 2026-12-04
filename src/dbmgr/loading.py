@@ -162,9 +162,10 @@ def load_lockfile(path: str | Path) -> dict[str, object]:
 
 
 def load_definition(path: str | Path) -> dict[str, object]:
-    """Read, parse, and validate a YAML or JSON artifact definition.
+    """Load an artifact declaration containing name, version, and downloads.
 
-    Filesystem ``OSError`` exceptions are allowed to propagate.
+    YAML versions must be quoted to preserve their string type. Filesystem
+    ``OSError`` exceptions are allowed to propagate.
     """
 
     filename = Path(path)

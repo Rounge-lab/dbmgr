@@ -1,18 +1,13 @@
-"""Validation for in-memory source and index artifact definitions."""
+"""Validation for in-memory artifact declarations."""
 
 from typing import NoReturn, cast
 
 from dbmgr.identity import canonical_specification_bytes
-from dbmgr.specification import (
-    SpecificationValidationError,
-    _require_exact_fields,
-    _validate_builder,
-    _validate_constraints,
-    _validate_index_inputs,
-    _validate_metadata,
-    _validate_outputs,
-    _validate_source_files,
-    validate_acquisition,
+from dbmgr.validation import (
+    validate_http_url,
+    validate_name_or_version,
+    validate_relative_path,
+    validate_sha256,
 )
 
 
@@ -24,65 +19,72 @@ def _fail(field_path: str, message: str) -> NoReturn:
     raise DefinitionValidationError(f"{field_path}: {message}")
 
 
+def _exact_fields(
+    value: object,
+    fields: set[str],
+    field_path: str,
+) -> dict[str, object]:
+    if not isinstance(value, dict):
+        _fail(field_path, "must be an object")
+
+    mapping = cast(dict[str, object], value)
+    actual_fields = set(mapping)
+    for field in sorted(actual_fields - fields):
+        _fail(f"{field_path}.{field}", "unknown field")
+    for field in sorted(fields - actual_fields):
+        _fail(f"{field_path}.{field}", "missing required field")
+
+    return mapping
+
+
 def _validate_definition_fields(definition: object) -> None:
-    if not isinstance(definition, dict):
-        _fail("$", "must be an object")
+    declaration = _exact_fields(definition, {"name", "version", "downloads"}, "$")
 
-    definition_mapping = cast(dict[str, object], definition)
-    kind = definition_mapping.get("kind")
-    if kind == "source":
-        source = _require_exact_fields(
-            definition,
-            {"schema_version", "kind", "name", "release", "files", "outputs"},
-            "$",
-            allowed_fields={"acquisition"},
+    for field in ("name", "version"):
+        validate_name_or_version(
+            declaration[field],
+            f"$.{field}",
+            DefinitionValidationError,
         )
-        _validate_metadata(source, "source")
-        _validate_source_files(source["files"])
-        _validate_outputs(source["outputs"])
 
-        if "acquisition" in source:
-            file_entries = cast(list[dict[str, object]], source["files"])
-            declared_paths = {cast(str, entry["path"]) for entry in file_entries}
-            validate_acquisition(
-                source["acquisition"],
-                "$.acquisition",
-                declared_paths,
-                DefinitionValidationError,
-            )
-        return
+    downloads = declaration["downloads"]
+    if not isinstance(downloads, list) or not downloads:
+        _fail("$.downloads", "must be a nonempty list")
 
-    if kind == "index":
-        index = _require_exact_fields(
-            definition,
-            {
-                "schema_version",
-                "kind",
-                "name",
-                "release",
-                "inputs",
-                "builder",
-                "outputs",
-            },
-            "$",
-            allowed_fields={"constraints"},
+    paths: list[str] = []
+    seen_paths: set[str] = set()
+    for index, download in enumerate(downloads):
+        field_path = f"$.downloads[{index}]"
+        entry = _exact_fields(download, {"path", "url", "sha256"}, field_path)
+        path_field = f"{field_path}.path"
+        path = validate_relative_path(
+            entry["path"], path_field, DefinitionValidationError
         )
-        _validate_metadata(index, "index")
-        _validate_index_inputs(index["inputs"], artifact_field="artifact")
-        _validate_builder(index["builder"])
-        _validate_constraints(index)
-        _validate_outputs(index["outputs"])
-        return
+        if path in seen_paths:
+            _fail(path_field, "duplicates a previous download path")
 
-    _fail("$.kind", 'must be either "source" or "index"')
+        validate_http_url(entry["url"], f"{field_path}.url", DefinitionValidationError)
+        validate_sha256(
+            entry["sha256"], f"{field_path}.sha256", DefinitionValidationError
+        )
+        paths.append(path)
+        seen_paths.add(path)
+
+    for index, path in enumerate(paths):
+        components = path.split("/")
+        for length in range(1, len(components)):
+            if "/".join(components[:length]) in seen_paths:
+                _fail(
+                    f"$.downloads[{index}].path",
+                    "has a declared download file ancestor",
+                )
 
 
 def validate_definition(definition: object) -> None:
-    """Validate a pipeline source or index definition without modifying it.
+    """Validate a small artifact declaration without modifying it.
 
-    Input names on index definitions remain unresolved artifact names. This
-    function does not calculate identities, resolve references, or access the
-    filesystem.
+    Validation does not access the filesystem, resolve references, or calculate
+    identities.
     """
 
     try:
@@ -90,7 +92,4 @@ def validate_definition(definition: object) -> None:
     except (TypeError, ValueError) as error:
         raise DefinitionValidationError(f"$: {error}") from error
 
-    try:
-        _validate_definition_fields(definition)
-    except SpecificationValidationError as error:
-        raise DefinitionValidationError(str(error)) from error
+    _validate_definition_fields(definition)
