@@ -3,9 +3,9 @@
 import re
 from collections.abc import Mapping, Set
 from typing import NoReturn, cast
-from urllib.parse import urlsplit
 
 from dbmgr.identity import canonical_specification_bytes
+from dbmgr.validation import validate_http_url, validate_relative_path
 
 
 class SpecificationValidationError(ValueError):
@@ -14,7 +14,6 @@ class SpecificationValidationError(ValueError):
 
 _SHA256_PATTERN = re.compile(r"[0-9a-f]{64}\Z")
 _ARTIFACT_ID_PATTERN = re.compile(r"sha256:[0-9a-f]{64}\Z")
-_WINDOWS_DRIVE_PATTERN = re.compile(r"[A-Za-z]:")
 
 
 def _fail(field_path: str, message: str) -> NoReturn:
@@ -42,25 +41,7 @@ def _require_exact_fields(
 
 
 def _validate_path(value: object, field_path: str) -> str:
-    if not isinstance(value, str) or not value:
-        _fail(field_path, "must be a nonempty relative POSIX path")
-
-    if "\x00" in value:
-        _fail(field_path, "must not contain NUL")
-    if "\\" in value:
-        _fail(field_path, "must use POSIX path separators")
-    if value.startswith("/"):
-        _fail(field_path, "must be relative")
-    if _WINDOWS_DRIVE_PATTERN.match(value):
-        _fail(field_path, "must not have a Windows drive prefix")
-
-    components = value.split("/")
-    if any(component == "" for component in components):
-        _fail(field_path, "must not contain empty path components")
-    if any(component in (".", "..") for component in components):
-        _fail(field_path, "must not contain '.' or '..' path components")
-
-    return value
+    return validate_relative_path(value, field_path, SpecificationValidationError)
 
 
 def _validate_path_declaration(
@@ -211,30 +192,7 @@ def _validate_acquisition_url(
     field_path: str,
     error_type: type[ValueError],
 ) -> None:
-    def fail(message: str) -> NoReturn:
-        raise error_type(f"{field_path}: {message}")
-
-    if not isinstance(url, str) or not url:
-        fail("must be a nonempty HTTP(S) URL")
-    if any(character.isspace() or ord(character) < 32 for character in url):
-        fail("must not contain whitespace or control characters")
-
-    try:
-        parsed = urlsplit(url)
-        hostname = parsed.hostname
-        port = parsed.port
-    except ValueError as error:
-        raise error_type(f"{field_path}: must be a valid HTTP(S) URL") from error
-
-    if (
-        parsed.scheme.lower() not in ("http", "https")
-        or not parsed.netloc
-        or not hostname
-        or (port is not None and not 0 <= port <= 65535)
-    ):
-        fail("must be an absolute HTTP(S) URL")
-    if parsed.username is not None or parsed.password is not None:
-        fail("must not contain embedded credentials")
+    validate_http_url(url, field_path, error_type)
 
 
 def _validate_acquisition_urls(
