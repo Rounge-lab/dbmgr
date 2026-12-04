@@ -53,16 +53,33 @@ class StageVerificationResult:
     content_digest: str
 
 
+def _reject_traversal_components(value: str, label: str) -> None:
+    normalized = value
+    if os.altsep:
+        normalized = normalized.replace(os.altsep, os.sep)
+    if any(component in (".", "..") for component in normalized.split(os.sep)):
+        raise StorageValidationError(f"{label}: traversal components are not allowed")
+
+
+def _validated_stage_path(stage: str | Path) -> Path:
+    text = str(stage)
+    if not text or "\x00" in text:
+        raise StorageValidationError("stage: must not be empty or contain NUL")
+
+    if isinstance(stage, str):
+        _reject_traversal_components(stage, "stage")
+    elif ".." in stage.parts:
+        raise StorageValidationError("stage: traversal components are not allowed")
+
+    return Path(stage).absolute()
+
+
 def _check_stage_directory(stage: Path) -> None:
     current = Path(stage.anchor)
-    components = stage.parts[1:]
-    for component in components:
+    _require_directory(current, error_type=StorageValidationError)
+    for component in stage.parts[1:]:
         current = current / component
-        mode = current.lstat().st_mode
-        if stat.S_ISLNK(mode):
-            raise StorageValidationError(f"{current}: stage path contains a symlink")
-        if not stat.S_ISDIR(mode):
-            raise StorageValidationError(f"{current}: stage path must be a directory")
+        _require_directory(current, error_type=StorageValidationError)
 
 
 def _check_metadata_file(path: Path) -> None:
@@ -185,6 +202,22 @@ def validate_storage_specification_paths(specification: dict[str, object]) -> No
         )
 
 
+def _validate_stage_location(stage: Path, metadata: dict[str, object]) -> None:
+    root_string = cast(str, metadata["install_root"])
+    _reject_traversal_components(root_string, "$.install_root")
+    root = Path(root_string)
+    if stage.parent != root / ".staging":
+        raise StorageValidationError(
+            "stage must be directly beneath the recorded installation root's "
+            ".staging directory"
+        )
+
+    digest = _artifact_hex(cast(str, metadata["artifact_id"]))
+    prefix = f"sha256-{digest}-"
+    if not stage.name.startswith(prefix) or len(stage.name) == len(prefix):
+        raise StorageValidationError("stage name does not match its artifact ID")
+
+
 def load_stage_metadata(stage: str | Path) -> dict[str, object]:
     """Load and validate all metadata for a staging directory.
 
@@ -192,7 +225,7 @@ def load_stage_metadata(stage: str | Path) -> dict[str, object]:
     where applicable.
     """
 
-    stage_path = Path(stage).absolute()
+    stage_path = _validated_stage_path(stage)
     _check_stage_directory(stage_path)
     metadata_path = stage_path / "stage.json"
     _check_metadata_file(metadata_path)
@@ -201,6 +234,7 @@ def load_stage_metadata(stage: str | Path) -> dict[str, object]:
         metadata = _validate_metadata_fields(parsed)
         specification = _validate_specification(metadata)
         validate_storage_specification_paths(specification)
+        _validate_stage_location(stage_path, metadata)
     except StorageValidationError as error:
         raise StorageValidationError(f"{metadata_path}: {error}") from error
 
@@ -443,7 +477,7 @@ def verify_stage(stage: str | Path) -> StageVerificationResult:
     staged data is not modified concurrently.
     """
 
-    stage_path = Path(stage).absolute()
+    stage_path = _validated_stage_path(stage)
     metadata = load_stage_metadata(stage_path)
     recorded_id = cast(str, metadata["artifact_id"])
     specification = cast(dict[str, object], metadata["specification"])
