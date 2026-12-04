@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
 
+from dbmgr.filesystem import _require_directory
 from dbmgr.identity import artifact_id, canonical_specification_bytes
 from dbmgr.loading import _parse_document
 from dbmgr.specification import (
@@ -21,6 +22,7 @@ from dbmgr.specification import (
     validate_source_specification,
 )
 from dbmgr.storage import StorageValidationError, _artifact_hex
+from dbmgr.validation import validate_relative_path
 
 _RESERVED_ROOT_NAMES = frozenset({"stage.json", "manifest.json", "receipt.json"})
 _CHUNK_SIZE = 1024 * 1024
@@ -35,6 +37,12 @@ class FileInventoryEntry:
     path: str
     size: int
     sha256: str
+
+
+@dataclass(frozen=True)
+class DirectoryInventoryResult:
+    directories: tuple[str, ...]
+    inventory: tuple[FileInventoryEntry, ...]
 
 
 @dataclass(frozen=True)
@@ -280,29 +288,91 @@ def _check_utf8_path(relative: str) -> None:
         ) from error
 
 
-def _walk_outputs(
-    stage: Path,
+def _walk_inventory(
+    root: Path,
     directory: Path,
     inventory: list[FileInventoryEntry],
+    directories: list[str],
     excluded_root_names: frozenset[str],
+    reserved_root_names: frozenset[str],
 ) -> None:
     for child in directory.iterdir():
-        relative = child.relative_to(stage).as_posix()
+        relative = child.relative_to(root).as_posix()
         _check_utf8_path(relative)
+        validate_relative_path(relative, relative, VerificationError)
         mode = child.lstat().st_mode
 
-        if directory == stage:
+        if directory == root:
             if child.name in excluded_root_names:
+                if not stat.S_ISREG(mode):
+                    raise VerificationError(
+                        f"{relative}: excluded metadata must be a regular file"
+                    )
                 continue
-            if child.name in _RESERVED_ROOT_NAMES:
+            if child.name in reserved_root_names:
                 raise VerificationError(f"{relative}: reserved root metadata name")
 
         if stat.S_ISDIR(mode):
-            _walk_outputs(stage, child, inventory, excluded_root_names)
+            directories.append(relative)
+            _walk_inventory(
+                root,
+                child,
+                inventory,
+                directories,
+                excluded_root_names,
+                reserved_root_names,
+            )
         elif stat.S_ISREG(mode):
             inventory.append(_hash_file(child, relative))
         else:
             raise VerificationError(f"{relative}: unsafe output entry")
+
+
+def inventory_directory(
+    directory: str | Path,
+    *,
+    excluded_root_names: frozenset[str] = frozenset(),
+    reserved_root_names: frozenset[str] = frozenset(),
+) -> DirectoryInventoryResult:
+    """Collect a read-only inventory, hashing every included file in full.
+
+    Unsafe paths, symlinks, and special entries are rejected. This operation
+    is not a race-free snapshot; callers must prevent concurrent modification.
+    """
+
+    directory_text = str(directory)
+    if not directory_text or "\x00" in directory_text:
+        raise VerificationError("directory must not be empty or contain NUL")
+    path = Path(directory)
+    if ".." in path.parts:
+        raise VerificationError("directory: traversal components are not allowed")
+
+    root = path.absolute()
+    current = Path(root.anchor)
+    _require_directory(current, error_type=VerificationError)
+    for component in root.parts[1:]:
+        current = current / component
+        _require_directory(current, error_type=VerificationError)
+
+    for name in excluded_root_names | reserved_root_names:
+        validate_relative_path(name, "metadata name", VerificationError)
+        if "/" in name:
+            raise VerificationError("metadata name: must be a single path component")
+
+    entries: list[FileInventoryEntry] = []
+    directories: list[str] = []
+    _walk_inventory(
+        root,
+        root,
+        entries,
+        directories,
+        excluded_root_names,
+        reserved_root_names,
+    )
+    return DirectoryInventoryResult(
+        directories=tuple(sorted(directories)),
+        inventory=tuple(sorted(entries, key=lambda entry: entry.path)),
+    )
 
 
 def _check_source_files(
@@ -333,9 +403,12 @@ def _verify_output_directory(
     """Verify declared outputs and return the sorted, checksummed inventory."""
 
     _check_declared_outputs(directory, specification)
-    entries: list[FileInventoryEntry] = []
-    _walk_outputs(directory, directory, entries, excluded_root_names)
-    inventory = tuple(sorted(entries, key=lambda entry: entry.path))
+    result = inventory_directory(
+        directory,
+        excluded_root_names=excluded_root_names,
+        reserved_root_names=_RESERVED_ROOT_NAMES,
+    )
+    inventory = result.inventory
     _check_source_files(specification, inventory)
     return inventory
 
