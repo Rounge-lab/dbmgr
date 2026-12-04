@@ -1,8 +1,8 @@
 """Managed artifact paths and creation of staging workspaces.
 
 Staging is created beneath the installation root's ``.staging`` directory to
-establish the intended layout. Publication checks that staging and the final destination reside on the same
-filesystem.
+establish the intended layout. Publication checks that staging and the final
+destination reside on the same filesystem.
 """
 
 import json
@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
 
+from dbmgr.filesystem import _create_directory_path
 from dbmgr.lockfile import validate_lockfile
 
 
@@ -68,11 +69,14 @@ def create_stage(
             f"artifact {artifact_id} is missing from the lockfile"
         )
 
+    root_text = str(root)
+    if not root_text or "\0" in root_text:
+        raise StorageValidationError("root must not be empty or contain NUL")
+
     entry = cast(dict[str, object], artifacts[artifact_id])
     install_root = Path(root).absolute()
     staging_root = install_root / ".staging"
-    install_root.mkdir(parents=True, exist_ok=True)
-    staging_root.mkdir(parents=True, exist_ok=True)
+    _create_directory_path(staging_root, error_type=StorageValidationError)
 
     stage_path = Path(tempfile.mkdtemp(prefix=f"sha256-{digest}-", dir=staging_root))
     metadata: dict[str, object] = {

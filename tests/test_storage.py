@@ -248,3 +248,98 @@ def test_staging_does_not_access_network(
     )
 
     assert result.path.is_dir()
+
+
+@pytest.mark.parametrize("root", ["", "invalid\0root"])
+def test_invalid_root_is_rejected_before_writes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    source_lockfile: dict[str, object],
+    root: str,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+
+    with pytest.raises(StorageValidationError, match="root"):
+        create_stage(source_lockfile, _source_id(source_lockfile), root)
+
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_root_traversal_is_rejected_before_writes(
+    tmp_path: Path,
+    source_lockfile: dict[str, object],
+) -> None:
+    root = tmp_path / "not-created" / ".." / "destination"
+
+    with pytest.raises(StorageValidationError, match="traversal"):
+        create_stage(source_lockfile, _source_id(source_lockfile), root)
+
+    assert not (tmp_path / "not-created").exists()
+    assert not (tmp_path / "destination").exists()
+
+
+def _make_symlink(link: Path, target: Path) -> None:
+    try:
+        link.symlink_to(target, target_is_directory=True)
+    except (NotImplementedError, OSError) as error:
+        pytest.skip(f"symlink creation unavailable: {error}")
+
+
+@pytest.mark.parametrize("dangling", [False, True])
+def test_symlink_root_component_is_rejected(
+    tmp_path: Path,
+    source_lockfile: dict[str, object],
+    dangling: bool,
+) -> None:
+    target = tmp_path / "target"
+    if not dangling:
+        target.mkdir()
+    link = tmp_path / "link"
+    _make_symlink(link, target)
+
+    with pytest.raises(StorageValidationError, match="nonsymlink directory"):
+        create_stage(source_lockfile, _source_id(source_lockfile), link / "root")
+
+    assert not (target / "root").exists()
+
+
+@pytest.mark.parametrize("dangling", [False, True])
+def test_symlink_staging_directory_is_rejected(
+    tmp_path: Path,
+    source_lockfile: dict[str, object],
+    dangling: bool,
+) -> None:
+    root = tmp_path / "root"
+    root.mkdir()
+    target = tmp_path / "target"
+    if not dangling:
+        target.mkdir()
+    _make_symlink(root / ".staging", target)
+
+    with pytest.raises(StorageValidationError, match="nonsymlink directory"):
+        create_stage(source_lockfile, _source_id(source_lockfile), root)
+
+    if not dangling:
+        assert list(target.iterdir()) == []
+    else:
+        assert not target.exists()
+
+
+@pytest.mark.parametrize("component", ["root", "staging"])
+def test_nondirectory_managed_component_is_rejected(
+    tmp_path: Path,
+    source_lockfile: dict[str, object],
+    component: str,
+) -> None:
+    root = tmp_path / "root"
+    if component == "root":
+        obstruction = root
+    else:
+        root.mkdir()
+        obstruction = root / ".staging"
+    obstruction.write_text("preserved", encoding="utf-8")
+
+    with pytest.raises(StorageValidationError, match="nonsymlink directory"):
+        create_stage(source_lockfile, _source_id(source_lockfile), root)
+
+    assert obstruction.read_text(encoding="utf-8") == "preserved"
