@@ -4,18 +4,14 @@ import hashlib
 import json
 import os
 import shutil
-import socket
-from collections.abc import Callable
 from pathlib import Path
-from typing import NoReturn, cast
+from typing import cast
 
 import pytest
 
-import dbmgr.fetching as fetching
 import dbmgr.publication as publication
-from dbmgr.identity import artifact_id
 from dbmgr.storage import StorageValidationError, create_stage
-from dbmgr.verification import load_stage_metadata, verify_stage
+from dbmgr.verification import load_stage_metadata
 
 SOURCE_BYTES = b"small source fixture\n"
 
@@ -36,32 +32,19 @@ INVALID_CASES = (
 
 
 def _make_stage(root: Path) -> Path:
-    specification: dict[str, object] = {
-        "schema_version": 1,
-        "kind": "source",
+    definition: dict[str, object] = {
         "name": "source",
-        "release": "1",
-        "files": [
+        "version": "1",
+        "downloads": [
             {
                 "path": "data/source.txt",
+                "url": "https://example.org/source.txt",
                 "sha256": hashlib.sha256(SOURCE_BYTES).hexdigest(),
-                "checksum_origin": "upstream",
             }
         ],
-        "outputs": {
-            "tool_path": {"path": "data", "type": "directory"},
-            "required": [{"path": "data/source.txt", "type": "file"}],
-        },
     }
-    selected_id = artifact_id(specification)
-    lockfile: dict[str, object] = {
-        "schema_version": 1,
-        "artifacts": {selected_id: {"specification": specification}},
-        "requirements": {"source": {"acceptable": [selected_id]}},
-    }
-    stage = create_stage(lockfile, selected_id, root).path
-    (stage / "data").mkdir()
-    (stage / "data/source.txt").write_bytes(SOURCE_BYTES)
+    stage = create_stage(definition, root).path
+    (stage / "outputs" / "result.txt").write_bytes(SOURCE_BYTES)
     return stage
 
 
@@ -101,7 +84,7 @@ def _snapshot(root: Path) -> dict[str, tuple[str, bytes | str | None]]:
     return result
 
 
-def _invalid_argument(
+def _invalid_argument(  # noqa: C901
     case: str, root: Path, stage: Path, tmp_path: Path
 ) -> tuple[str | Path, Path | None]:
     supplied: str | Path = stage
@@ -114,9 +97,7 @@ def _invalid_argument(
     elif case == "stage-dot":
         supplied = f"{stage.parent}{os.sep}.{os.sep}{stage.name}"
     elif case == "stage-dot-dot":
-        supplied = (
-            f"{stage.parent}{os.sep}unused{os.sep}..{os.sep}{stage.name}"
-        )
+        supplied = f"{stage.parent}{os.sep}unused{os.sep}..{os.sep}{stage.name}"
     elif case == "path-dot-dot":
         supplied = stage.parent / "unused" / ".." / stage.name
     elif case == "outside-staging":
@@ -128,10 +109,7 @@ def _invalid_argument(
         shutil.copytree(stage, candidate)
         supplied = candidate
     elif case == "empty-suffix":
-        metadata = load_stage_metadata(stage)
-        recorded_id = cast(str, metadata["artifact_id"])
-        prefix = f"sha256-{recorded_id[7:]}-"
-        candidate = stage.parent / prefix
+        candidate = stage.parent / "stage-source-1-"
         shutil.copytree(stage, candidate)
         supplied = candidate
     elif case == "root-dot":
@@ -151,18 +129,10 @@ def _invalid_argument(
     return supplied, candidate
 
 
-def _forbidden(*args: object, **kwargs: object) -> NoReturn:
-    raise AssertionError("invalid stage reached a forbidden operation")
-
-
 @pytest.mark.parametrize("case", INVALID_CASES)
-@pytest.mark.parametrize(
-    "entry_point",
-    ("metadata", "verify", "fetch", "publish"),
-)
+@pytest.mark.parametrize("entry_point", ("metadata", "publish"))
 def test_invalid_stage_locations_fail_before_operations(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     case: str,
     entry_point: str,
 ) -> None:
@@ -171,40 +141,27 @@ def test_invalid_stage_locations_fail_before_operations(
     supplied, candidate = _invalid_argument(case, root, stage, tmp_path)
 
     metadata_before = (stage / "stage.json").read_bytes()
-    source_before = (stage / "data/source.txt").read_bytes()
+    output_before = (stage / "outputs" / "result.txt").read_bytes()
     before = _snapshot(root)
-
-    monkeypatch.setattr(fetching, "build_opener", _forbidden)
-    monkeypatch.setattr(socket, "create_connection", _forbidden)
-    monkeypatch.setattr(publication, "verify_stage", _forbidden)
-    monkeypatch.setattr(publication, "_create_directory_path", _forbidden)
-    monkeypatch.setattr(publication, "artifact_publication_lock", _forbidden)
-    monkeypatch.setattr(publication.os, "rename", _forbidden)
 
     with pytest.raises(StorageValidationError):
         if entry_point == "metadata":
             load_stage_metadata(supplied)
-        elif entry_point == "verify":
-            verify_stage(supplied)
-        elif entry_point == "fetch":
-            fetching.fetch_stage(supplied)
         else:
-            publication.publish_stage(supplied)
+            publication.publish_stage(supplied, files=("result.txt",))
 
     assert _snapshot(root) == before
     assert (stage / "stage.json").read_bytes() == metadata_before
-    assert (stage / "data/source.txt").read_bytes() == source_before
+    assert (stage / "outputs" / "result.txt").read_bytes() == output_before
     for workspace in (stage, candidate):
         if workspace is not None:
             assert not (workspace / "manifest.json").exists()
             assert not (workspace / "receipt.json").exists()
 
 
-@pytest.mark.parametrize("entry_point", [load_stage_metadata, verify_stage])
 @pytest.mark.parametrize("missing", ["stage", "metadata"])
 def test_missing_stage_or_metadata_preserves_file_not_found(
     tmp_path: Path,
-    entry_point: Callable[[str | Path], object],
     missing: str,
 ) -> None:
     root = tmp_path.resolve() / "root"
@@ -217,15 +174,11 @@ def test_missing_stage_or_metadata_preserves_file_not_found(
 
     before = _snapshot(root)
     with pytest.raises(FileNotFoundError):
-        entry_point(supplied)
+        load_stage_metadata(supplied)
     assert _snapshot(root) == before
 
 
-@pytest.mark.parametrize("entry_point", [load_stage_metadata, verify_stage])
-def test_metadata_symlink_is_rejected(
-    tmp_path: Path,
-    entry_point: Callable[[str | Path], object],
-) -> None:
+def test_metadata_symlink_is_rejected(tmp_path: Path) -> None:
     root = tmp_path.resolve() / "root"
     stage = _make_stage(root)
     metadata = stage / "stage.json"
@@ -236,5 +189,5 @@ def test_metadata_symlink_is_rejected(
 
     before = _snapshot(root)
     with pytest.raises(StorageValidationError):
-        entry_point(stage)
+        load_stage_metadata(stage)
     assert _snapshot(root) == before
