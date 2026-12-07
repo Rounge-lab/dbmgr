@@ -127,6 +127,20 @@ def test_invalid_metadata(
         load_stage_metadata(stage)
 
 
+def test_legacy_stage_reports_unsupported_format(tmp_path: Path) -> None:
+    stage = make_stage(tmp_path)
+    metadata = {
+        "schema_version": 1,
+        "artifact_id": "sha256:" + "0" * 64,
+        "specification": {},
+        "install_root": str(stage.parent.parent),
+    }
+    (stage / "stage.json").write_text(json.dumps(metadata), encoding="utf-8")
+
+    with pytest.raises(StorageValidationError, match="unsupported stage format 1"):
+        load_stage_metadata(stage)
+
+
 @pytest.mark.parametrize(
     "text",
     [

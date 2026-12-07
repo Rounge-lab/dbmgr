@@ -83,10 +83,9 @@ def _validate_metadata_fields(metadata: object) -> dict[str, object]:
 
     result = cast(dict[str, object], metadata)
     required = {"schema_version", "declaration", "install_root"}
-    for field in sorted(set(result) - required):
-        raise StorageValidationError(f"$.{field}: unknown field")
-    for field in sorted(required - set(result)):
-        raise StorageValidationError(f"$.{field}: missing required field")
+
+    if "schema_version" not in result:
+        raise StorageValidationError("$.schema_version: missing required field")
 
     version = result["schema_version"]
     if type(version) is not int:
@@ -95,6 +94,11 @@ def _validate_metadata_fields(metadata: object) -> dict[str, object]:
         raise StorageValidationError(
             f"$.schema_version: unsupported stage format {version}; expected 2"
         )
+
+    for field in sorted(set(result) - required):
+        raise StorageValidationError(f"$.{field}: unknown field")
+    for field in sorted(required - set(result)):
+        raise StorageValidationError(f"$.{field}: missing required field")
 
     try:
         validate_definition(result["declaration"])
