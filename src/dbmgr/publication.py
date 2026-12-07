@@ -1,4 +1,4 @@
-"""Publish verified stages under per-artifact advisory locks.
+"""Publish selected outputs under per-artifact advisory locks.
 
 Staging contents must not change throughout publication; verification is not a
 race-free snapshot. Advisory locks coordinate cooperating publishers only.
@@ -9,23 +9,27 @@ Administrators must prevent uncoordinated namespace changes: portable
 import errno
 import json
 import os
-import stat
+import shutil
+import tempfile
+from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal, cast
 
-from dbmgr import __version__
-from dbmgr.loading import _parse_document
-from dbmgr.locking import _create_directory_path, artifact_publication_lock
-from dbmgr.managed_verification import verify_manifest_outputs
-from dbmgr.manifest import ManifestValidationError, create_manifest, validate_manifest
+from dbmgr.assembly import assemble_selected_outputs, validate_selected_outputs
+from dbmgr.filesystem import _create_directory_path
+from dbmgr.locking import artifact_publication_lock
+from dbmgr.managed_verification import (
+    inspect_managed_location,
+    verify_managed_artifact,
+)
+from dbmgr.manifest import create_manifest
+from dbmgr.outputs import OutputSelector, validate_output_selectors
 from dbmgr.storage import StorageValidationError, artifact_directory
 from dbmgr.verification import (
     VerificationError,
     _validated_stage_path,
     load_stage_metadata,
-    verify_stage,
 )
 
 
@@ -35,77 +39,27 @@ class PublicationConflictError(ValueError):
 
 @dataclass(frozen=True)
 class PublicationResult:
-    artifact_id: str
+    name: str
+    version: str
     path: Path
-    content_digest: str
-    status: Literal["published", "already_published"]
+    status: Literal["published", "already_exists"]
 
 
-def _publication_location(
-    stage: str | Path,
-) -> tuple[Path, Path, Path, dict[str, object]]:
-    stage_path = _validated_stage_path(stage)
-    metadata = load_stage_metadata(stage_path)
-    root = Path(cast(str, metadata["install_root"]))
+def _selectors(
+    files: Sequence[str], directories: Sequence[str]
+) -> tuple[OutputSelector, ...]:
+    if isinstance(files, (str, bytes)) or isinstance(directories, (str, bytes)):
+        raise StorageValidationError("file and directory selectors must be sequences")
 
-    selected_id = cast(str, metadata["artifact_id"])
-    return stage_path, root, artifact_directory(root, selected_id), metadata
-
-
-def _conflict(destination: Path, stage: Path, reason: str) -> PublicationConflictError:
-    return PublicationConflictError(
-        f"{destination}: publication conflict: {reason}; retained stage: {stage}"
-    )
+    entries = [{"path": path, "type": "file"} for path in files]
+    entries.extend({"path": path, "type": "directory"} for path in directories)
+    return validate_output_selectors(entries, error_type=StorageValidationError)
 
 
-def _require_regular_metadata(path: Path, *, optional: bool) -> None:
-    try:
-        mode = path.lstat().st_mode
-    except FileNotFoundError:
-        if optional:
-            return
-        raise
-    if not stat.S_ISREG(mode):
-        raise VerificationError(f"{path}: metadata must be a regular nonsymlink file")
-
-
-def _check_existing_destination(
-    destination: Path,
-    stage: Path,
-    proposed: dict[str, object],
-) -> None:
-    try:
-        if not stat.S_ISDIR(destination.lstat().st_mode):
-            raise VerificationError("destination must be a nonsymlink directory")
-
-        manifest_path = destination / "manifest.json"
-        _require_regular_metadata(manifest_path, optional=False)
-        parsed = _parse_document(manifest_path, ManifestValidationError)
-        validate_manifest(parsed)
-        existing = cast(dict[str, object], parsed)
-
-        for name in ("receipt.json", "stage.json"):
-            _require_regular_metadata(destination / name, optional=True)
-
-        verify_manifest_outputs(destination, existing)
-
-        for field in ("artifact_id", "specification", "inventory"):
-            if existing[field] != proposed[field]:
-                raise VerificationError(f"existing manifest {field} differs")
-    except (FileNotFoundError, ManifestValidationError, VerificationError) as error:
-        raise _conflict(destination, stage, str(error)) from error
-
-
-def _write_metadata(
-    path: Path,
-    payload: dict[str, object],
-    created: list[Path],
-) -> None:
-    stream = path.open("x", encoding="utf-8")
-    created.append(path)
-    with stream:
+def _write_manifest(path: Path, manifest: dict[str, object]) -> None:
+    with path.open("x", encoding="utf-8") as stream:
         json.dump(
-            payload,
+            manifest,
             stream,
             sort_keys=True,
             separators=(",", ":"),
@@ -117,88 +71,138 @@ def _write_metadata(
         os.fsync(stream.fileno())
 
 
-def _rollback_metadata(created: list[Path]) -> None:
-    first_error: BaseException | None = None
-    for path in reversed(created):
-        try:
-            path.unlink()
-        except BaseException as error:
-            if first_error is None:
-                first_error = error
-    if first_error is not None:
-        raise first_error
+def _compare_existing(
+    root: Path,
+    name: str,
+    version: str,
+    destination: Path,
+    proposed: dict[str, object],
+) -> None:
+    try:
+        existing = verify_managed_artifact(root, name, version)
+    except FileNotFoundError as error:
+        raise VerificationError(
+            f"{destination}: published installation disappeared during verification"
+        ) from error
+
+    if existing.manifest != proposed:
+        raise PublicationConflictError(
+            f"{destination}: publication conflict: existing manifest differs"
+        )
 
 
-def _write_and_rename(
+def _install(
     stage: Path,
+    workspace: Path,
+    root: Path,
+    name: str,
+    version: str,
     destination: Path,
     manifest: dict[str, object],
-    content_digest: str,
-) -> None:
-    receipt: dict[str, object] = {
-        "schema_version": 1,
-        "operation": "published",
-        "timestamp": datetime.now(UTC).isoformat(),
-        "package_version": __version__,
-        "verification": {"level": "full", "content_digest": content_digest},
-    }
-    created: list[Path] = []
-    try:
-        _write_metadata(stage / "manifest.json", manifest, created)
-        _write_metadata(stage / "receipt.json", receipt, created)
-        try:
-            destination.lstat()
-        except FileNotFoundError:
-            pass
-        else:
-            raise _conflict(destination, stage, "destination appeared before rename")
-        os.rename(stage, destination)
-    except BaseException as error:
-        try:
-            _rollback_metadata(created)
-        except BaseException as cleanup_error:
-            raise cleanup_error from error
-        raise
-
-
-def publish_stage(stage: str | Path) -> PublicationResult:
-    """Fully verify and publish a stage without accessing the network.
-
-    The caller must prevent concurrent modifications to the stage throughout
-    this operation. Failed and competing stages are retained.
-    """
-
-    stage_path, root, destination, initial_metadata = _publication_location(stage)
-    verification = verify_stage(stage_path)
-    metadata = load_stage_metadata(stage_path)
-    if metadata != initial_metadata:
-        raise StorageValidationError(f"{stage_path}: staging metadata changed")
-
-    specification = cast(dict[str, object], metadata["specification"])
-    manifest = create_manifest(specification, verification)
-    _create_directory_path(destination.parent)
-
-    with artifact_publication_lock(root, verification.artifact_id):
-        if stage_path.lstat().st_dev != destination.parent.lstat().st_dev:
+) -> Literal["published", "already_exists"]:
+    with artifact_publication_lock(root, name, version):
+        _create_directory_path(destination.parent, error_type=StorageValidationError)
+        destination_device = destination.parent.lstat().st_dev
+        if (
+            stage.lstat().st_dev != destination_device
+            or workspace.lstat().st_dev != destination_device
+        ):
             raise OSError(
                 errno.EXDEV,
                 "staging and publication destination must share a filesystem",
             )
 
-        try:
-            destination.lstat()
-        except FileNotFoundError:
-            _write_and_rename(
-                stage_path, destination, manifest, verification.content_digest
-            )
-            status: Literal["published", "already_published"] = "published"
-        else:
-            _check_existing_destination(destination, stage_path, manifest)
-            status = "already_published"
+        if inspect_managed_location(root, name, version) is not None:
+            _compare_existing(root, name, version, destination, manifest)
+            return "already_exists"
 
+        _write_manifest(workspace / "manifest.json", manifest)
+        if inspect_managed_location(root, name, version) is not None:
+            _compare_existing(root, name, version, destination, manifest)
+            return "already_exists"
+
+        os.rename(workspace, destination)
+        return "published"
+
+
+def _cleanup_success(
+    stage: Path,
+    workspace: Path,
+    destination: Path,
+    *,
+    renamed: bool,
+) -> None:
+    failures: list[tuple[Path, OSError]] = []
+    paths = [stage]
+    if not renamed:
+        paths.append(workspace)
+
+    for path in paths:
+        try:
+            shutil.rmtree(path)
+        except OSError as error:
+            failures.append((path, error))
+
+    if failures:
+        details = "; ".join(f"{path}: {error}" for path, error in failures)
+        raise OSError(
+            f"publication succeeded at {destination}, but workspace cleanup failed; "
+            f"retained workspace paths: {details}"
+        ) from failures[0][1]
+
+
+def publish_stage(
+    stage: str | Path,
+    *,
+    files: Sequence[str] = (),
+    directories: Sequence[str] = (),
+) -> PublicationResult:
+    """Assemble and publish selected outputs without accessing the network.
+
+    The caller must prevent concurrent modifications to the stage throughout
+    this operation. Failed stages and publication workspaces are retained.
+    """
+
+    stage_path = _validated_stage_path(stage)
+    workspace: Path | None = None
+    renamed = False
+    try:
+        metadata = load_stage_metadata(stage_path)
+        declaration = cast(dict[str, object], metadata["declaration"])
+        root = Path(cast(str, metadata["install_root"]))
+        name = cast(str, declaration["name"])
+        version = cast(str, declaration["version"])
+        destination = artifact_directory(root, name, version)
+
+        selectors = _selectors(files, directories)
+        outputs = stage_path / "outputs"
+        validate_selected_outputs(outputs, selectors)
+
+        workspace = Path(
+            tempfile.mkdtemp(
+                prefix=f"publish-{name}-{version}-",
+                dir=root / ".staging",
+            )
+        )
+        inventory = assemble_selected_outputs(outputs, workspace, selectors)
+        manifest = create_manifest(declaration, selectors, inventory)
+        if load_stage_metadata(stage_path) != metadata:
+            raise StorageValidationError(f"{stage_path}: staging metadata changed")
+
+        status = _install(
+            stage_path, workspace, root, name, version, destination, manifest
+        )
+        renamed = status == "published"
+    except BaseException as error:
+        error.add_note(f"retained stage: {stage_path}")
+        if workspace is not None and not renamed:
+            error.add_note(f"retained publication workspace: {workspace}")
+        raise
+
+    _cleanup_success(stage_path, workspace, destination, renamed=renamed)
     return PublicationResult(
-        artifact_id=verification.artifact_id,
+        name=name,
+        version=version,
         path=destination,
-        content_digest=verification.content_digest,
         status=status,
     )

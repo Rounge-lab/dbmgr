@@ -10,7 +10,11 @@ import shutil
 import stat
 from pathlib import Path
 
-from dbmgr.filesystem import _create_directory_path, _require_directory
+from dbmgr.filesystem import (
+    _create_directory_path,
+    _require_directory_path,
+    _validated_absolute_path,
+)
 from dbmgr.outputs import (
     OutputSelector,
     validate_output_inventory,
@@ -27,20 +31,10 @@ _COPY_BUFFER_SIZE = 1024 * 1024
 
 
 def _checked_directory(path: str | Path, label: str) -> Path:
-    text = str(path)
-    if not text or "\x00" in text:
-        raise StorageValidationError(f"{label}: must not be empty or contain NUL")
-
-    supplied = Path(path)
-    if ".." in supplied.parts:
-        raise StorageValidationError(f"{label}: traversal components are not allowed")
-
-    absolute = supplied.absolute()
-    current = Path(absolute.anchor)
-    _require_directory(current, error_type=VerificationError)
-    for component in absolute.parts[1:]:
-        current = current / component
-        _require_directory(current, error_type=VerificationError)
+    absolute = _validated_absolute_path(
+        path, label=label, error_type=StorageValidationError
+    )
+    _require_directory_path(absolute, error_type=VerificationError)
     return absolute
 
 
@@ -82,9 +76,24 @@ def _selected_path(outputs: Path, selector: OutputSelector) -> Path:
     return current
 
 
-def _copy_selector(
-    outputs: Path, workspace: Path, selector: OutputSelector
+def validate_selected_outputs(
+    outputs: str | Path,
+    selectors: tuple[OutputSelector, ...],
 ) -> None:
+    """Inspect selected outputs and reject unsafe directory descendants."""
+
+    validated_selectors = validate_output_selectors(
+        [{"path": selector.path, "type": selector.type} for selector in selectors],
+        error_type=StorageValidationError,
+    )
+    outputs_path = _checked_directory(outputs, "outputs")
+    for selector in validated_selectors:
+        selected = _selected_path(outputs_path, selector)
+        if selector.type == "directory":
+            inventory_directory(selected)
+
+
+def _copy_selector(outputs: Path, workspace: Path, selector: OutputSelector) -> None:
     source = _selected_path(outputs, selector)
     destination = workspace.joinpath(*selector.path.split("/"))
     if selector.type == "file":
@@ -123,6 +132,7 @@ def assemble_selected_outputs(
         [{"path": selector.path, "type": selector.type} for selector in selectors],
         error_type=StorageValidationError,
     )
+    validate_selected_outputs(outputs, validated_selectors)
     outputs_path = _checked_directory(outputs, "outputs")
     workspace_path = _checked_directory(workspace, "workspace")
     if outputs_path.is_relative_to(workspace_path) or workspace_path.is_relative_to(
