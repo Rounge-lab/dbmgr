@@ -9,7 +9,9 @@ import pytest
 import dbmgr.records as records
 
 
-@pytest.mark.parametrize("case", ["dot", "relative-dot", "absolute-dot", "absolute-parent"])
+@pytest.mark.parametrize(
+    "case", ["dot", "relative-dot", "absolute-dot", "absolute-parent"]
+)
 def test_record_rejects_raw_traversal_before_writes(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
