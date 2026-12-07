@@ -23,6 +23,7 @@ from dbmgr.manifest import ManifestValidationError, create_manifest, validate_ma
 from dbmgr.storage import StorageValidationError, artifact_directory
 from dbmgr.verification import (
     VerificationError,
+    _validated_stage_path,
     load_stage_metadata,
     verify_stage,
 )
@@ -40,31 +41,12 @@ class PublicationResult:
     status: Literal["published", "already_published"]
 
 
-def _reject_string_traversal(path: str) -> None:
-    normalized = path
-    if os.altsep:
-        normalized = normalized.replace(os.altsep, os.sep)
-    if any(component in (".", "..") for component in normalized.split(os.sep)):
-        raise StorageValidationError(f"{path}: traversal components are not allowed")
-
-
 def _publication_location(
     stage: str | Path,
 ) -> tuple[Path, Path, Path, dict[str, object]]:
-    if isinstance(stage, str):
-        _reject_string_traversal(stage)
-    elif ".." in stage.parts:
-        raise StorageValidationError(f"{stage}: traversal components are not allowed")
-
-    stage_path = Path(stage).absolute()
+    stage_path = _validated_stage_path(stage)
     metadata = load_stage_metadata(stage_path)
-    root_string = cast(str, metadata["install_root"])
-    _reject_string_traversal(root_string)
-    root = Path(root_string).absolute()
-    if stage_path.parent != root / ".staging":
-        raise StorageValidationError(
-            f"{stage_path}: stage must be directly beneath {root / '.staging'}"
-        )
+    root = Path(cast(str, metadata["install_root"]))
 
     selected_id = cast(str, metadata["artifact_id"])
     return stage_path, root, artifact_directory(root, selected_id), metadata

@@ -18,8 +18,13 @@ from urllib.parse import urljoin
 from urllib.request import HTTPRedirectHandler, OpenerDirector, Request, build_opener
 
 from dbmgr.specification import _validate_acquisition_url
-from dbmgr.storage import StorageValidationError, _artifact_hex
-from dbmgr.verification import VerificationError, _hash_file, load_stage_metadata
+from dbmgr.storage import StorageValidationError
+from dbmgr.verification import (
+    VerificationError,
+    _hash_file,
+    _validated_stage_path,
+    load_stage_metadata,
+)
 
 _CHUNK_SIZE = 1024 * 1024
 _TIMEOUT = 30
@@ -87,34 +92,6 @@ class _SafeRedirectHandler(HTTPRedirectHandler):
     http_error_303 = http_error_302
     http_error_307 = http_error_302
     http_error_308 = http_error_302
-
-
-def _stage_path(stage: str | Path) -> Path:
-    supplied = os.fspath(stage)
-    if not supplied or "\x00" in supplied:
-        raise StorageValidationError("stage path must be nonempty and contain no NUL")
-    path = Path(supplied)
-    if ".." in path.parts:
-        raise StorageValidationError("stage path must not contain '..' components")
-    return path.absolute()
-
-
-def _validate_location(stage: Path, metadata: dict[str, object]) -> None:
-    root = Path(cast(str, metadata["install_root"]))
-    if ".." in root.parts:
-        raise StorageValidationError(
-            "recorded installation root must not contain '..' components"
-        )
-
-    digest = _artifact_hex(cast(str, metadata["artifact_id"]))
-    prefix = f"sha256-{digest}-"
-    if stage.parent != root / ".staging":
-        raise StorageValidationError(
-            "stage must be directly beneath the recorded installation root's "
-            ".staging directory"
-        )
-    if not stage.name.startswith(prefix) or len(stage.name) == len(prefix):
-        raise StorageValidationError("stage name does not match its artifact ID")
 
 
 def _check_output_tree(stage: Path, directory: Path) -> None:
@@ -288,12 +265,11 @@ def fetch_stage(stage: str | Path, *, offline: bool = False) -> FetchResult:
     stage modification.
     """
 
-    stage_path = _stage_path(stage)
+    stage_path = _validated_stage_path(stage)
     metadata = load_stage_metadata(stage_path)
     specification = cast(dict[str, object], metadata["specification"])
     if specification["kind"] != "source":
         raise StorageValidationError("fetching requires a source stage")
-    _validate_location(stage_path, metadata)
     _check_output_tree(stage_path, stage_path)
 
     acquisitions: dict[str, list[str]] = {}
