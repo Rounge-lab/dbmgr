@@ -7,7 +7,11 @@ from typing import cast
 import pytest
 
 from dbmgr.storage import StorageValidationError, create_stage
-from dbmgr.verification import VerificationError, inventory_directory, load_stage_metadata
+from dbmgr.verification import (
+    VerificationError,
+    inventory_directory,
+    load_stage_metadata,
+)
 
 SOURCE_BYTES = b"small source fixture\n"
 
@@ -77,6 +81,20 @@ def test_load_stage_metadata(tmp_path: Path) -> None:
         "declaration": definition(),
         "install_root": str(tmp_path.resolve() / "root"),
     }
+
+
+@pytest.mark.parametrize("directory", ["inputs", "outputs", "scratch"])
+def test_load_stage_metadata_does_not_recreate_missing_directory(
+    tmp_path: Path, directory: str
+) -> None:
+    stage = make_stage(tmp_path)
+    missing = stage / directory
+    missing.rmdir()
+
+    metadata = load_stage_metadata(stage)
+
+    assert metadata["declaration"] == definition()
+    assert not missing.exists()
 
 
 @pytest.mark.parametrize(

@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
 
+from dbmgr.definition import DefinitionValidationError, validate_definition
 from dbmgr.filesystem import _require_directory_path, _validated_absolute_path
 from dbmgr.identity import artifact_id, canonical_specification_bytes
 from dbmgr.loading import _parse_document
@@ -21,7 +22,7 @@ from dbmgr.specification import (
     validate_index_specification,
     validate_source_specification,
 )
-from dbmgr.storage import StorageValidationError, _artifact_hex
+from dbmgr.storage import StorageValidationError
 from dbmgr.validation import validate_relative_path
 
 _RESERVED_ROOT_NAMES = frozenset({"stage.json", "manifest.json", "receipt.json"})
@@ -81,24 +82,29 @@ def _validate_metadata_fields(metadata: object) -> dict[str, object]:
         raise StorageValidationError("$: metadata must be an object")
 
     result = cast(dict[str, object], metadata)
-    required = {"schema_version", "artifact_id", "specification", "install_root"}
-    allowed = required | {"acquisition"}
-    for field in sorted(set(result) - allowed):
+    required = {"schema_version", "declaration", "install_root"}
+    for field in sorted(set(result) - required):
         raise StorageValidationError(f"$.{field}: unknown field")
     for field in sorted(required - set(result)):
         raise StorageValidationError(f"$.{field}: missing required field")
 
     version = result["schema_version"]
-    if type(version) is not int or version != 1:
-        raise StorageValidationError("$.schema_version: must be the integer 1")
+    if type(version) is not int:
+        raise StorageValidationError("$.schema_version: must be an integer")
+    if version != 2:
+        raise StorageValidationError(
+            f"$.schema_version: unsupported stage format {version}; expected 2"
+        )
 
-    recorded_id = result["artifact_id"]
-    if not isinstance(recorded_id, str):
-        raise StorageValidationError("$.artifact_id: must be a string")
     try:
-        _artifact_hex(recorded_id)
-    except StorageValidationError as error:
-        raise StorageValidationError(f"$.artifact_id: {error}") from error
+        validate_definition(result["declaration"])
+    except DefinitionValidationError as error:
+        message = str(error)
+        if message.startswith("$"):
+            message = "$.declaration" + message[1:]
+        else:
+            message = f"$.declaration: {message}"
+        raise StorageValidationError(message) from error
 
     root = result["install_root"]
     if (
@@ -198,10 +204,12 @@ def _validate_stage_location(stage: Path, metadata: dict[str, object]) -> None:
             ".staging directory"
         )
 
-    digest = _artifact_hex(cast(str, metadata["artifact_id"]))
-    prefix = f"sha256-{digest}-"
+    declaration = cast(dict[str, object], metadata["declaration"])
+    name = cast(str, declaration["name"])
+    version = cast(str, declaration["version"])
+    prefix = f"stage-{name}-{version}-"
     if not stage.name.startswith(prefix) or len(stage.name) == len(prefix):
-        raise StorageValidationError("stage name does not match its artifact ID")
+        raise StorageValidationError("stage name does not match its declaration")
 
 
 def load_stage_metadata(stage: str | Path) -> dict[str, object]:
@@ -218,8 +226,6 @@ def load_stage_metadata(stage: str | Path) -> dict[str, object]:
     parsed = _parse_document(metadata_path, StorageValidationError)
     try:
         metadata = _validate_metadata_fields(parsed)
-        specification = _validate_specification(metadata)
-        validate_storage_specification_paths(specification)
         _validate_stage_location(stage_path, metadata)
     except StorageValidationError as error:
         raise StorageValidationError(f"{metadata_path}: {error}") from error
