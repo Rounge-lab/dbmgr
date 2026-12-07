@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
 
-from dbmgr.filesystem import _require_directory
+from dbmgr.filesystem import _require_directory_path, _validated_absolute_path
 from dbmgr.identity import artifact_id, canonical_specification_bytes
 from dbmgr.loading import _parse_document
 from dbmgr.specification import (
@@ -53,33 +53,16 @@ class StageVerificationResult:
     content_digest: str
 
 
-def _reject_traversal_components(value: str, label: str) -> None:
-    normalized = value
-    if os.altsep:
-        normalized = normalized.replace(os.altsep, os.sep)
-    if any(component in (".", "..") for component in normalized.split(os.sep)):
-        raise StorageValidationError(f"{label}: traversal components are not allowed")
-
-
 def _validated_stage_path(stage: str | Path) -> Path:
-    text = str(stage)
-    if not text or "\x00" in text:
-        raise StorageValidationError("stage: must not be empty or contain NUL")
-
-    if isinstance(stage, str):
-        _reject_traversal_components(stage, "stage")
-    elif ".." in stage.parts:
-        raise StorageValidationError("stage: traversal components are not allowed")
-
-    return Path(stage).absolute()
+    return _validated_absolute_path(
+        stage,
+        label="stage",
+        error_type=StorageValidationError,
+    )
 
 
 def _check_stage_directory(stage: Path) -> None:
-    current = Path(stage.anchor)
-    _require_directory(current, error_type=StorageValidationError)
-    for component in stage.parts[1:]:
-        current = current / component
-        _require_directory(current, error_type=StorageValidationError)
+    _require_directory_path(stage, error_type=StorageValidationError)
 
 
 def _check_metadata_file(path: Path) -> None:
@@ -204,8 +187,11 @@ def validate_storage_specification_paths(specification: dict[str, object]) -> No
 
 def _validate_stage_location(stage: Path, metadata: dict[str, object]) -> None:
     root_string = cast(str, metadata["install_root"])
-    _reject_traversal_components(root_string, "$.install_root")
-    root = Path(root_string)
+    root = _validated_absolute_path(
+        root_string,
+        label="$.install_root",
+        error_type=StorageValidationError,
+    )
     if stage.parent != root / ".staging":
         raise StorageValidationError(
             "stage must be directly beneath the recorded installation root's "
@@ -374,19 +360,12 @@ def inventory_directory(
     is not a race-free snapshot; callers must prevent concurrent modification.
     """
 
-    directory_text = str(directory)
-    if not directory_text or "\x00" in directory_text:
-        raise VerificationError("directory must not be empty or contain NUL")
-    path = Path(directory)
-    if ".." in path.parts:
-        raise VerificationError("directory: traversal components are not allowed")
-
-    root = path.absolute()
-    current = Path(root.anchor)
-    _require_directory(current, error_type=VerificationError)
-    for component in root.parts[1:]:
-        current = current / component
-        _require_directory(current, error_type=VerificationError)
+    root = _validated_absolute_path(
+        directory,
+        label="directory",
+        error_type=VerificationError,
+    )
+    _require_directory_path(root, error_type=VerificationError)
 
     for name in excluded_root_names | reserved_root_names:
         validate_relative_path(name, "metadata name", VerificationError)

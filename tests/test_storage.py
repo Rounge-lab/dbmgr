@@ -1,4 +1,5 @@
 import json
+import os
 from copy import deepcopy
 from pathlib import Path
 from typing import cast
@@ -250,7 +251,7 @@ def test_staging_does_not_access_network(
     assert result.path.is_dir()
 
 
-@pytest.mark.parametrize("root", ["", "invalid\0root"])
+@pytest.mark.parametrize("root", ["", "invalid\0root", ".", "./destination"])
 def test_invalid_root_is_rejected_before_writes(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -260,6 +261,27 @@ def test_invalid_root_is_rejected_before_writes(
     monkeypatch.chdir(tmp_path)
 
     with pytest.raises(StorageValidationError, match="root"):
+        create_stage(source_lockfile, _source_id(source_lockfile), root)
+
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("case", ["absolute-dot", "absolute-parent", "relative-parent"])
+def test_raw_root_traversal_is_rejected_before_writes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    source_lockfile: dict[str, object],
+    case: str,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    if case == "absolute-dot":
+        root = f"{tmp_path}{os.sep}."
+    elif case == "absolute-parent":
+        root = f"{tmp_path}{os.sep}unused{os.sep}..{os.sep}destination"
+    else:
+        root = f"unused{os.sep}..{os.sep}destination"
+
+    with pytest.raises(StorageValidationError, match="traversal"):
         create_stage(source_lockfile, _source_id(source_lockfile), root)
 
     assert list(tmp_path.iterdir()) == []

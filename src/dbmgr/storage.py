@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
 
-from dbmgr.filesystem import _create_directory_path
+from dbmgr.filesystem import _create_directory_path, _validated_absolute_path
 from dbmgr.lockfile import validate_lockfile
 
 
@@ -69,12 +69,12 @@ def create_stage(
             f"artifact {artifact_id} is missing from the lockfile"
         )
 
-    root_text = str(root)
-    if not root_text or "\0" in root_text:
-        raise StorageValidationError("root must not be empty or contain NUL")
-
+    install_root = _validated_absolute_path(
+        root,
+        label="root",
+        error_type=StorageValidationError,
+    )
     entry = cast(dict[str, object], artifacts[artifact_id])
-    install_root = Path(root).absolute()
     staging_root = install_root / ".staging"
     _create_directory_path(staging_root, error_type=StorageValidationError)
 
