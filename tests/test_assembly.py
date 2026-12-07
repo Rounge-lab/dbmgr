@@ -140,9 +140,7 @@ def test_invalid_selectors(
 
 
 @pytest.mark.parametrize("selector_type", ["file", "directory"])
-def test_missing_selected_path(
-    roots: tuple[Path, Path], selector_type: str
-) -> None:
+def test_missing_selected_path(roots: tuple[Path, Path], selector_type: str) -> None:
     outputs, workspace = roots
     with pytest.raises(FileNotFoundError):
         assemble_selected_outputs(
@@ -151,9 +149,7 @@ def test_missing_selected_path(
 
 
 @pytest.mark.parametrize("selector_type", ["file", "directory"])
-def test_selected_type_mismatch(
-    roots: tuple[Path, Path], selector_type: str
-) -> None:
+def test_selected_type_mismatch(roots: tuple[Path, Path], selector_type: str) -> None:
     outputs, workspace = roots
     if selector_type == "file":
         (outputs / "selected").mkdir()
@@ -267,7 +263,9 @@ def test_invalid_root_arguments(
     destination: str | Path = invalid if which == "workspace" else workspace
 
     with pytest.raises(StorageValidationError):
-        assemble_selected_outputs(source, destination, (OutputSelector("file", "file"),))
+        assemble_selected_outputs(
+            source, destination, (OutputSelector("file", "file"),)
+        )
 
 
 @pytest.mark.parametrize("relationship", ["same", "workspace-child", "outputs-child"])

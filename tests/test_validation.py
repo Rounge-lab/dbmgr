@@ -49,9 +49,7 @@ def test_invalid_name_or_version(value: object, field_path: str) -> None:
     with pytest.raises(SharedValidationError) as exc:
         validate_name_or_version(value, field_path, SharedValidationError)
 
-    assert str(exc.value) == (
-        f"{field_path}: must match [A-Za-z0-9][A-Za-z0-9._-]*"
-    )
+    assert str(exc.value) == (f"{field_path}: must match [A-Za-z0-9][A-Za-z0-9._-]*")
 
 
 @pytest.mark.parametrize("error_type", [ValueError, SharedValidationError])

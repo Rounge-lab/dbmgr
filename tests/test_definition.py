@@ -133,7 +133,9 @@ def test_invalid_download_path(path: str) -> None:
     definition = declaration()
     definition["downloads"][0]["path"] = path
 
-    with pytest.raises(DefinitionValidationError, match=r"^\$:|^\$\.downloads\[0\]\.path:"):
+    with pytest.raises(
+        DefinitionValidationError, match=r"^\$:|^\$\.downloads\[0\]\.path:"
+    ):
         validate_definition(definition)
 
 
@@ -198,8 +200,7 @@ def test_file_ancestor_conflict(paths: list[str], descendant_index: int) -> None
         validate_definition(definition)
 
     assert str(error.value) == (
-        f"$.downloads[{descendant_index}].path: "
-        "has a declared download file ancestor"
+        f"$.downloads[{descendant_index}].path: has a declared download file ancestor"
     )
 
 

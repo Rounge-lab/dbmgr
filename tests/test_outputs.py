@@ -313,7 +313,9 @@ def test_inventory_rejects_missing_selected_output(selector_type: str) -> None:
 def test_inventory_rejects_wrong_selected_type(selector_type: str) -> None:
     directories = ("output",) if selector_type == "file" else ()
     inventory = () if selector_type == "file" else (file_entry("output"),)
-    with pytest.raises(ValueError, match="output selector type does not match inventory"):
+    with pytest.raises(
+        ValueError, match="output selector type does not match inventory"
+    ):
         validate_output_inventory(
             (OutputSelector("output", selector_type),),
             directories,

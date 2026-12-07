@@ -26,7 +26,9 @@ def _validate_output_path(
     try:
         path.encode("utf-8")
     except UnicodeEncodeError as error:
-        raise error_type(f"{field_path}: path must be representable as UTF-8") from error
+        raise error_type(
+            f"{field_path}: path must be representable as UTF-8"
+        ) from error
 
     if path.split("/", 1)[0] in _RESERVED_ROOT_NAMES:
         raise error_type(f"{field_path}: uses a reserved root metadata name")
@@ -68,7 +70,9 @@ def validate_output_selectors(
         ):
             raise error_type(f'{entry_path}.type: must be "file" or "directory"')
         if path in seen:
-            raise error_type(f"{entry_path}.path: duplicates a previous output selector")
+            raise error_type(
+                f"{entry_path}.path: duplicates a previous output selector"
+            )
 
         seen.add(path)
         selectors.append(OutputSelector(path, selector_type))
@@ -84,7 +88,7 @@ def validate_output_selectors(
     return tuple(sorted(selectors, key=lambda selector: selector.path))
 
 
-def validate_output_inventory(
+def validate_output_inventory(  # noqa: C901
     selectors: tuple[OutputSelector, ...],
     directories: tuple[str, ...],
     inventory: tuple[FileInventoryEntry, ...],
@@ -145,9 +149,13 @@ def validate_output_inventory(
             selected_directories.add(selector.path)
 
         if selector.path in other:
-            raise error_type(f"{selector.path}: output selector type does not match inventory")
+            raise error_type(
+                f"{selector.path}: output selector type does not match inventory"
+            )
         if selector.path not in expected:
-            raise error_type(f"{selector.path}: selected output is missing from inventory")
+            raise error_type(
+                f"{selector.path}: selected output is missing from inventory"
+            )
 
     for path in file_paths:
         if path not in selected_files and not any(
@@ -161,8 +169,6 @@ def validate_output_inventory(
             and not any(
                 path.startswith(directory + "/") for directory in selected_directories
             )
-            and not any(
-                selector.path.startswith(path + "/") for selector in selectors
-            )
+            and not any(selector.path.startswith(path + "/") for selector in selectors)
         ):
             raise error_type(f"{path}: directory is outside selected outputs")

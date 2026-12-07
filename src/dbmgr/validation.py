@@ -15,9 +15,7 @@ def validate_name_or_version(
     error_type: type[ValueError],
 ) -> str:
     if not isinstance(value, str) or not _NAME_VERSION_PATTERN.fullmatch(value):
-        raise error_type(
-            f"{field_path}: must match [A-Za-z0-9][A-Za-z0-9._-]*"
-        )
+        raise error_type(f"{field_path}: must match [A-Za-z0-9][A-Za-z0-9._-]*")
 
     return value
 
@@ -67,9 +65,7 @@ def validate_http_url(
     if not isinstance(url, str) or not url:
         fail("must be a nonempty HTTP(S) URL")
     if any(
-        character.isspace()
-        or ord(character) < 32
-        or 127 <= ord(character) <= 159
+        character.isspace() or ord(character) < 32 or 127 <= ord(character) <= 159
         for character in url
     ):
         fail("must not contain whitespace or control characters")

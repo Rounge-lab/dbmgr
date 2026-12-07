@@ -267,9 +267,7 @@ def test_rejects_nested_duplicate_definition_json_keys(tmp_path: Path) -> None:
     path.write_text(
         '{"name":"example","version":"1.0","downloads":['
         '{"path":"data/file","url":"https://example.org/file",'
-        '"url":"https://mirror.example.org/file","sha256":"'
-        + "a" * 64
-        + '"}]}',
+        '"url":"https://mirror.example.org/file","sha256":"' + "a" * 64 + '"}]}',
         encoding="utf-8",
     )
 
@@ -310,9 +308,8 @@ def test_definition_validation_error_includes_filename_and_field_path(
     with pytest.raises(DefinitionLoadError) as error:
         load_definition(path)
 
-    assert (
-        f"{path}: $.version: must match [A-Za-z0-9][A-Za-z0-9._-]*"
-        in str(error.value)
+    assert f"{path}: $.version: must match [A-Za-z0-9][A-Za-z0-9._-]*" in str(
+        error.value
     )
 
 
@@ -393,7 +390,10 @@ def test_url_is_part_of_loaded_declaration(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     ("contents", "message"),
     [
-        ("defaults: &defaults {}\n<<: *defaults\n", "YAML merge keys are not supported"),
+        (
+            "defaults: &defaults {}\n<<: *defaults\n",
+            "YAML merge keys are not supported",
+        ),
         ("name: example\n7: value\n", "mapping keys must be strings"),
     ],
 )

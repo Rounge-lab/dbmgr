@@ -77,7 +77,9 @@ def _validate_inventory(value: object) -> tuple[FileInventoryEntry, ...]:
     if not isinstance(value, list):
         raise ManifestValidationError("$.inventory: must be a list")
 
-    return tuple(_validate_inventory_entry(item, index) for index, item in enumerate(value))
+    return tuple(
+        _validate_inventory_entry(item, index) for index, item in enumerate(value)
+    )
 
 
 def _validate_directories(value: object) -> tuple[str, ...]:

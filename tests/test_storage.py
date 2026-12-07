@@ -95,7 +95,9 @@ def test_stages_are_unique_absolute_and_preserve_metadata(
     assert definition == original
 
     definition["name"] = "changed"
-    assert json.loads(metadata_path.read_text(encoding="utf-8"))["declaration"] == original
+    assert (
+        json.loads(metadata_path.read_text(encoding="utf-8"))["declaration"] == original
+    )
 
 
 def test_invalid_definition_fails_before_creating_root(tmp_path: Path) -> None:

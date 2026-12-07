@@ -95,9 +95,7 @@ def test_inspection_missing_component_propagates_file_not_found(tmp_path: Path) 
 
 
 @pytest.mark.parametrize("dangling", [False, True])
-def test_inspection_rejects_symlink_components(
-    tmp_path: Path, dangling: bool
-) -> None:
+def test_inspection_rejects_symlink_components(tmp_path: Path, dangling: bool) -> None:
     target = tmp_path / "target"
     if not dangling:
         target.mkdir()

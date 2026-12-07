@@ -72,13 +72,15 @@ def _check_destination(destination: Path) -> None:
         destination.lstat()
     except FileNotFoundError:
         return
-    raise FileExistsError(errno.EEXIST, "record destination already exists", destination)
+    raise FileExistsError(
+        errno.EEXIST, "record destination already exists", destination
+    )
 
 
 def _link_record(temporary: Path, destination: Path) -> None:
     try:
         os.link(temporary, destination)
-    except (FileExistsError, PermissionError):
+    except FileExistsError, PermissionError:
         raise
     except NotImplementedError as error:
         raise OSError(

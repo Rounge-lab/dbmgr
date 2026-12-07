@@ -118,8 +118,7 @@ def _assert_retained_stage(error: BaseException, stage: Path) -> None:
     assert stage.is_absolute()
     assert stage.is_dir()
     assert any(
-        f"retained stage: {stage}" in note
-        for note in getattr(error, "__notes__", [])
+        f"retained stage: {stage}" in note for note in getattr(error, "__notes__", [])
     )
 
 
@@ -387,9 +386,7 @@ def test_corrupt_installation_is_not_reused(
     elif corruption == "invalid-json":
         manifest.write_text("{", encoding="utf-8")
     elif corruption == "duplicate-keys":
-        manifest.write_text(
-            '{"schema_version":2,"schema_version":2}', encoding="utf-8"
-        )
+        manifest.write_text('{"schema_version":2,"schema_version":2}', encoding="utf-8")
     elif corruption in ("old-schema", "wrong-name", "wrong-version"):
         data = json.loads(manifest.read_text(encoding="utf-8"))
         if corruption == "old-schema":
@@ -494,9 +491,7 @@ def test_download_transform_and_publish(
     assert not stage.exists()
 
 
-def test_fetch_creates_unique_stages(
-    tmp_path: Path, http_server: ServerState
-) -> None:
+def test_fetch_creates_unique_stages(tmp_path: Path, http_server: ServerState) -> None:
     http_server.responses["/source"] = Response(body=b"source")
     definition = _definition(
         {"source": b"source"}, {"source": http_server.url("/source")}
@@ -698,7 +693,7 @@ class _FailingWriteStream:
     def __init__(self, stream: IO[bytes]) -> None:
         self.stream = stream
 
-    def __enter__(self) -> "_FailingWriteStream":
+    def __enter__(self) -> _FailingWriteStream:
         self.stream.__enter__()
         return self
 
