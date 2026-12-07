@@ -6,7 +6,6 @@ destination reside on the same filesystem.
 """
 
 import json
-import re
 import tempfile
 from copy import deepcopy
 from dataclasses import dataclass
@@ -27,20 +26,6 @@ class StageResult:
     name: str
     version: str
     path: Path
-
-
-_ARTIFACT_ID_PATTERN = re.compile(r"sha256:[0-9a-f]{64}")
-
-
-def _artifact_hex(artifact_id: str) -> str:
-    if not isinstance(artifact_id, str) or not _ARTIFACT_ID_PATTERN.fullmatch(
-        artifact_id
-    ):
-        raise StorageValidationError(
-            "artifact ID must be sha256: followed by 64 lowercase hexadecimal "
-            "characters"
-        )
-    return artifact_id.removeprefix("sha256:")
 
 
 def artifact_directory(root: str | Path, name: object, version: object) -> Path:

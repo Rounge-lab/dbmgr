@@ -1,11 +1,10 @@
-"""Canonical artifact specification serialization and identity utilities.
+"""Canonical JSON serialization utilities.
 
 These utilities validate only the canonical JSON value domain. They do not
 validate schema fields, paths, or ``schema_version``. JSON and YAML loaders
 must reject duplicate input keys before constructing a dictionary.
 """
 
-import hashlib
 import json
 
 
@@ -65,7 +64,7 @@ def _normalize_value(value: object, active_containers: set[int]) -> object:
 
 
 def canonical_specification_bytes(specification: object) -> bytes:
-    """Validate and serialize a specification using canonical JSON bytes.
+    """Validate and serialize a mapping using canonical JSON bytes.
 
     The top-level value must be a dictionary. Supported values are dictionaries
     with string keys, lists, strings, integers, booleans, and ``None``.
@@ -92,10 +91,3 @@ def canonical_specification_bytes(specification: object) -> bytes:
         return serialized.encode("utf-8")
     except UnicodeEncodeError as error:
         raise ValueError("Strings must be valid UTF-8") from error
-
-
-def artifact_id(specification: object) -> str:
-    """Return the SHA-256 identity of a canonical artifact specification."""
-
-    digest = hashlib.sha256(canonical_specification_bytes(specification)).hexdigest()
-    return f"sha256:{digest}"

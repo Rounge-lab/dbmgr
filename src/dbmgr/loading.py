@@ -1,4 +1,4 @@
-"""Load and validate artifact definitions, lockfiles, and site catalogs from YAML or JSON.
+"""Load declarations and shared YAML or JSON documents.
 
 YAML scalar interpretation follows PyYAML's safe loader. Quote version-like
 strings such as ``"1.8.0"`` to ensure they are interpreted as strings.
@@ -13,21 +13,11 @@ import yaml
 from yaml.constructor import ConstructorError
 from yaml.nodes import MappingNode
 
-from dbmgr.catalog import CatalogValidationError, validate_catalog
 from dbmgr.definition import DefinitionValidationError, validate_definition
-from dbmgr.lockfile import LockfileValidationError, validate_lockfile
-
-
-class LockfileLoadError(ValueError):
-    """Raised when a lockfile cannot be parsed or fails schema validation."""
 
 
 class DefinitionLoadError(ValueError):
     """Raised when a definition cannot be parsed or fails schema validation."""
-
-
-class CatalogLoadError(ValueError):
-    """Raised when a site catalog cannot be parsed or fails schema validation."""
 
 
 class _DuplicateJSONKeyError(ValueError):
@@ -136,29 +126,13 @@ def _parse_document(path: str | Path, error_type: type[ValueError]) -> object:
     except (json.JSONDecodeError, _DuplicateJSONKeyError, yaml.YAMLError) as error:
         location = _parser_location(error)
         location_suffix = f" ({location})" if location else ""
-        raise error_type(f"{filename}{location_suffix}: {error}") from error
-
-
-def load_lockfile(path: str | Path) -> dict[str, object]:
-    """Read, parse, and validate a YAML or JSON lockfile.
-
-    File extensions are selected case-insensitively: ``.yaml`` and ``.yml``
-    use PyYAML's safe loader, while ``.json`` uses the standard JSON parser.
-    Acquisition metadata is validated as part of the lockfile but remains
-    separate from artifact identity.
-
-    Filesystem ``OSError`` exceptions are allowed to propagate.
-    """
-
-    filename = Path(path)
-    parsed = _parse_document(filename, LockfileLoadError)
-
-    try:
-        validate_lockfile(parsed)
-    except LockfileValidationError as error:
-        raise LockfileLoadError(f"{filename}: {error}") from error
-
-    return cast(dict[str, object], parsed)
+        if isinstance(error, json.JSONDecodeError):
+            message = error.msg
+        elif isinstance(error, _DuplicateJSONKeyError):
+            message = str(error)
+        else:
+            message = getattr(error, "problem", None) or "invalid YAML document"
+        raise error_type(f"{filename}{location_suffix}: {message}") from error
 
 
 def load_definition(path: str | Path) -> dict[str, object]:
@@ -175,22 +149,5 @@ def load_definition(path: str | Path) -> dict[str, object]:
         validate_definition(parsed)
     except DefinitionValidationError as error:
         raise DefinitionLoadError(f"{filename}: {error}") from error
-
-    return cast(dict[str, object], parsed)
-
-
-def load_catalog(path: str | Path) -> dict[str, object]:
-    """Read, parse, and validate a YAML or JSON site catalog.
-
-    Filesystem ``OSError`` exceptions are allowed to propagate.
-    """
-
-    filename = Path(path)
-    parsed = _parse_document(filename, CatalogLoadError)
-
-    try:
-        validate_catalog(parsed)
-    except CatalogValidationError as error:
-        raise CatalogLoadError(f"{filename}: {error}") from error
 
     return cast(dict[str, object], parsed)
