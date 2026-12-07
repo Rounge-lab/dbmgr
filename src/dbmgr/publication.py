@@ -166,8 +166,10 @@ def publish_stage(
     stage_path = _validated_stage_path(stage)
     workspace: Path | None = None
     renamed = False
+    stage_validated = False
     try:
         metadata = load_stage_metadata(stage_path)
+        stage_validated = True
         declaration = cast(dict[str, object], metadata["declaration"])
         root = Path(cast(str, metadata["install_root"]))
         name = cast(str, declaration["name"])
@@ -194,7 +196,8 @@ def publish_stage(
         )
         renamed = status == "published"
     except BaseException as error:
-        error.add_note(f"retained stage: {stage_path}")
+        if stage_validated:
+            error.add_note(f"retained stage: {stage_path}")
         if workspace is not None and not renamed:
             error.add_note(f"retained publication workspace: {workspace}")
         raise
@@ -206,3 +209,15 @@ def publish_stage(
         path=destination,
         status=status,
     )
+
+
+def publication_record(result: PublicationResult) -> dict[str, object]:
+    """Return a machine-readable publication result."""
+
+    return {
+        "schema_version": 1,
+        "status": result.status,
+        "name": result.name,
+        "version": result.version,
+        "location": str(result.path),
+    }

@@ -11,7 +11,7 @@ import tempfile
 from collections.abc import Sequence
 from pathlib import Path
 
-from dbmgr.filesystem import _require_directory
+from dbmgr.filesystem import _require_directory_path, _validated_absolute_path
 
 _UNSUPPORTED_LINK_ERRNOS = frozenset(
     value
@@ -21,14 +21,14 @@ _UNSUPPORTED_LINK_ERRNOS = frozenset(
 
 
 def _absolute_path(value: str | Path, label: str) -> Path:
-    text = str(value)
-    if not text or "\x00" in text:
-        raise OSError(f"{label} must not be empty or contain NUL")
-
-    path = Path(value)
-    if ".." in path.parts:
-        raise OSError(f"{label} must not contain traversal components")
-    return path.absolute()
+    try:
+        return _validated_absolute_path(
+            value,
+            label=label,
+            error_type=ValueError,
+        )
+    except ValueError as error:
+        raise OSError(str(error)) from error
 
 
 def _validate_exclusions(
@@ -55,12 +55,8 @@ def _validate_exclusions(
 
 
 def _check_parent(parent: Path) -> None:
-    current = Path(parent.anchor)
     try:
-        _require_directory(current, error_type=ValueError)
-        for component in parent.parts[1:]:
-            current = current / component
-            _require_directory(current, error_type=ValueError)
+        _require_directory_path(parent, error_type=ValueError)
     except ValueError as error:
         raise OSError(
             f"{parent}: record parents must be real nonsymlink directories"

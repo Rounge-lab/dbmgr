@@ -144,12 +144,16 @@ def test_invalid_stage_locations_fail_before_operations(
     output_before = (stage / "outputs" / "result.txt").read_bytes()
     before = _snapshot(root)
 
-    with pytest.raises(StorageValidationError):
+    with pytest.raises(StorageValidationError) as error:
         if entry_point == "metadata":
             load_stage_metadata(supplied)
         else:
             publication.publish_stage(supplied, files=("result.txt",))
 
+    assert not any(
+        note.startswith("retained stage:")
+        for note in getattr(error.value, "__notes__", [])
+    )
     assert _snapshot(root) == before
     assert (stage / "stage.json").read_bytes() == metadata_before
     assert (stage / "outputs" / "result.txt").read_bytes() == output_before
@@ -160,9 +164,11 @@ def test_invalid_stage_locations_fail_before_operations(
 
 
 @pytest.mark.parametrize("missing", ["stage", "metadata"])
+@pytest.mark.parametrize("entry_point", ("metadata", "publish"))
 def test_missing_stage_or_metadata_preserves_file_not_found(
     tmp_path: Path,
     missing: str,
+    entry_point: str,
 ) -> None:
     root = tmp_path.resolve() / "root"
     stage = _make_stage(root)
@@ -173,8 +179,16 @@ def test_missing_stage_or_metadata_preserves_file_not_found(
         (stage / "stage.json").unlink()
 
     before = _snapshot(root)
-    with pytest.raises(FileNotFoundError):
-        load_stage_metadata(supplied)
+    with pytest.raises(FileNotFoundError) as error:
+        if entry_point == "metadata":
+            load_stage_metadata(supplied)
+        else:
+            publication.publish_stage(supplied, files=("result.txt",))
+
+    assert not any(
+        note.startswith("retained stage:")
+        for note in getattr(error.value, "__notes__", [])
+    )
     assert _snapshot(root) == before
 
 

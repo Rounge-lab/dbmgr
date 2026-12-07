@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pytest
 
+import dbmgr.storage as storage
 from dbmgr.definition import DefinitionValidationError
 from dbmgr.storage import StorageValidationError, artifact_directory, create_stage
 
@@ -151,12 +152,45 @@ def test_metadata_write_failure_retains_stage(
     monkeypatch.setattr("dbmgr.storage.json.dump", fail_dump)
     root = tmp_path / "root"
 
-    with pytest.raises(OSError, match="simulated metadata failure"):
+    with pytest.raises(OSError, match="simulated metadata failure") as error:
         create_stage(definition, root)
 
     stages = list((root / ".staging").iterdir())
     assert len(stages) == 1
     assert stages[0].is_dir()
+    assert stages[0].is_absolute()
+    assert any(str(stages[0]) in note for note in error.value.__notes__)
+
+
+def test_subdirectory_creation_failure_retains_stage(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    definition: dict[str, object],
+) -> None:
+    original = storage._create_directory_path
+    failure = PermissionError("simulated outputs creation failure")
+
+    def fail_outputs(path: Path, *, error_type: type[ValueError]) -> None:
+        if path.name == "outputs":
+            raise failure
+        original(path, error_type=error_type)
+
+    monkeypatch.setattr(storage, "_create_directory_path", fail_outputs)
+    root = tmp_path / "root"
+
+    with pytest.raises(PermissionError) as error:
+        create_stage(definition, root)
+
+    assert error.value is failure
+    stages = list((root / ".staging").iterdir())
+    assert len(stages) == 1
+    stage = stages[0]
+    assert stage.is_absolute()
+    assert stage.is_dir()
+    assert stage.name.startswith("stage-example-source-1.8.0-")
+    assert (stage / "stage.json").is_file()
+    assert (stage / "inputs").is_dir()
+    assert any(str(stage) in note for note in error.value.__notes__)
 
 
 def test_staging_does_not_access_network(
