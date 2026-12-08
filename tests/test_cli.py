@@ -1,782 +1,619 @@
 import hashlib
 import json
-import shutil
+import os
+from collections.abc import Sequence
 from pathlib import Path
-from typing import cast
 
 import pytest
 
-from dbmgr import Resolver
+import dbmgr.cli as cli
+import dbmgr.publication as publication
 from dbmgr.cli import main
-from dbmgr.identity import artifact_id
-from dbmgr.loading import CatalogLoadError
-from dbmgr.manifest import validate_manifest
-from dbmgr.publication import publish_stage
-from dbmgr.resolution import ResolutionNotFoundError
+from dbmgr.managed_verification import verify_managed_artifact
+from dbmgr.publication import PublicationResult, publish_stage
+from dbmgr.resolution import ResolutionResult
 from dbmgr.storage import create_stage
 
 
-@pytest.fixture
-def locked_source(tmp_path: Path) -> tuple[Path, str]:
-    specification: dict[str, object] = {
-        "schema_version": 1,
-        "kind": "source",
-        "name": "example-source",
-        "release": "1.8.0",
-        "files": [
+def declaration(version: str = "1") -> dict[str, object]:
+    return {
+        "name": "source",
+        "version": version,
+        "downloads": [
             {
-                "path": "data/sequences.fasta.gz",
-                "sha256": "a" * 64,
-                "checksum_origin": "upstream",
+                "path": "input.txt",
+                "url": "https://example.org/input.txt",
+                "sha256": hashlib.sha256(b"input").hexdigest(),
             }
         ],
-        "outputs": {
-            "tool_path": {"path": "data", "type": "directory"},
-            "required": [{"path": "data/sequences.fasta.gz", "type": "file"}],
-        },
     }
-    source_id = artifact_id(specification)
-    lockfile = {
-        "schema_version": 1,
-        "artifacts": {source_id: {"specification": specification}},
-        "requirements": {"source": {"acceptable": [source_id]}},
-    }
-    path = tmp_path / "lock.json"
-    path.write_text(json.dumps(lockfile), encoding="utf-8")
-    return path, source_id
 
 
-def test_stage_prints_only_path(
-    tmp_path: Path,
-    locked_source: tuple[Path, str],
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    lock, source_id = locked_source
-    root = tmp_path / "root"
+def make_stage(root: Path, version: str = "1") -> Path:
+    stage = create_stage(declaration(version), root).path
+    outputs = stage / "outputs"
+    (outputs / "data" / "empty").mkdir(parents=True)
+    (outputs / "data" / "result.txt").write_bytes(b"published output")
+    (outputs / "standalone.txt").write_bytes(b"standalone")
+    return stage
 
-    status = main(
-        ["stage", "--lock", str(lock), "--artifact", source_id, "--root", str(root)]
-    )
 
+def install(root: Path, version: str = "1") -> Path:
+    stage = make_stage(root, version)
+    return publish_stage(
+        stage,
+        files=("standalone.txt",),
+        directories=("data",),
+    ).path
+
+
+def assert_failure_output(
+    capsys: pytest.CaptureFixture[str], status: int, expected: int
+) -> str:
     captured = capsys.readouterr()
-    assert status == 0
-    path = Path(captured.out.removesuffix("\n"))
-    assert captured.out == f"{path}\n"
-    assert path.is_dir()
-    assert path.parent == root / ".staging"
-    assert captured.err == ""
-
-
-def test_stage_json(
-    tmp_path: Path,
-    locked_source: tuple[Path, str],
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    lock, source_id = locked_source
-    root = tmp_path / "root"
-
-    status = main(
-        [
-            "stage",
-            "--lock",
-            str(lock),
-            "--artifact",
-            source_id,
-            "--root",
-            str(root),
-            "--json",
-        ]
-    )
-
-    captured = capsys.readouterr()
-    assert status == 0
-    payload = json.loads(captured.out)
-    assert set(payload) == {"artifact_id", "path"}
-    assert payload["artifact_id"] == source_id
-    assert Path(payload["path"]).is_dir()
-    assert Path(payload["path"]).parent == root / ".staging"
-    assert (
-        captured.out
-        == json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n"
-    )
-    assert captured.err == ""
-
-
-def test_stage_absent_artifact_is_invalid_input(
-    tmp_path: Path,
-    locked_source: tuple[Path, str],
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    lock, source_id = locked_source
-    missing_id = "sha256:" + "0" * 64
-    assert missing_id != source_id
-
-    status = main(
-        [
-            "stage",
-            "--lock",
-            str(lock),
-            "--artifact",
-            missing_id,
-            "--root",
-            str(tmp_path / "root"),
-        ]
-    )
-
-    captured = capsys.readouterr()
-    assert status == 2
-    assert captured.out == ""
-    assert "missing from the lockfile" in captured.err
-
-
-def test_stage_missing_lockfile(
-    tmp_path: Path,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    status = main(
-        [
-            "stage",
-            "--lock",
-            str(tmp_path / "missing.json"),
-            "--artifact",
-            "sha256:" + "a" * 64,
-            "--root",
-            str(tmp_path / "root"),
-        ]
-    )
-
-    captured = capsys.readouterr()
-    assert status == 3
+    assert status == expected
     assert captured.out == ""
     assert captured.err
-
-
-def test_stage_filesystem_error(
-    tmp_path: Path,
-    locked_source: tuple[Path, str],
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    lock, source_id = locked_source
-
-    def fail_mkdtemp(*args: object, **kwargs: object) -> str:
-        raise OSError("simulated filesystem failure")
-
-    monkeypatch.setattr("dbmgr.storage.tempfile.mkdtemp", fail_mkdtemp)
-    status = main(
-        [
-            "stage",
-            "--lock",
-            str(lock),
-            "--artifact",
-            source_id,
-            "--root",
-            str(tmp_path / "root"),
-        ]
-    )
-
-    captured = capsys.readouterr()
-    assert status == 6
-    assert captured.out == ""
-    assert "simulated filesystem failure" in captured.err
+    return captured.err
 
 
 @pytest.mark.parametrize(
     "arguments",
     [
         [],
-        ["--artifact", "sha256:" + "a" * 64, "--root", "root"],
-        ["--lock", "lock.json", "--root", "root"],
-        ["--lock", "lock.json", "--artifact", "sha256:" + "a" * 64],
+        ["fetch"],
+        ["fetch", "--definition", "definition.json"],
+        ["fetch", "--root", "root"],
+        ["publish", "--file", "result.txt"],
+        ["resolve"],
+        ["resolve", "--name", "source", "--version", "1"],
+        ["resolve", "--root", "root", "--version", "1"],
+        ["resolve", "--root", "root", "--name", "source"],
+        ["validate-definition"],
+        ["validate-lock"],
+        ["artifact-id"],
+        ["stage"],
+        ["verify-stage"],
+        ["verify"],
+        ["verify-external"],
+        ["register"],
+        ["explain"],
     ],
 )
-def test_stage_requires_options(
-    arguments: list[str],
-    capsys: pytest.CaptureFixture[str],
+def test_parser_rejects_missing_options_and_removed_commands(
+    arguments: list[str], capsys: pytest.CaptureFixture[str]
 ) -> None:
     with pytest.raises(SystemExit) as error:
-        main(["stage", *arguments])
+        main(arguments)
 
     captured = capsys.readouterr()
     assert error.value.code == 2
     assert captured.out == ""
-    assert "required" in captured.err
-
-
-@pytest.fixture
-def source_stage(tmp_path: Path) -> tuple[Path, str]:
-    contents = b"source fixture\n"
-    specification: dict[str, object] = {
-        "schema_version": 1,
-        "kind": "source",
-        "name": "source",
-        "release": "1",
-        "files": [
-            {
-                "path": "data/source.txt",
-                "sha256": hashlib.sha256(contents).hexdigest(),
-                "checksum_origin": "upstream",
-            }
-        ],
-        "outputs": {
-            "tool_path": {"path": "data", "type": "directory"},
-            "required": [{"path": "data/source.txt", "type": "file"}],
-        },
-    }
-    source_id = artifact_id(specification)
-    lockfile: dict[str, object] = {
-        "schema_version": 1,
-        "artifacts": {source_id: {"specification": specification}},
-        "requirements": {"source": {"acceptable": [source_id]}},
-    }
-    stage = create_stage(lockfile, source_id, tmp_path.resolve() / "root").path
-    (stage / "data").mkdir()
-    (stage / "data/source.txt").write_bytes(contents)
-    return stage, source_id
-
-
-def test_verify_stage_output(
-    source_stage: tuple[Path, str],
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    stage, _ = source_stage
-
-    status = main(["verify-stage", "--stage", str(stage)])
-
-    captured = capsys.readouterr()
-    assert status == 0
-    assert stage.is_absolute()
-    assert captured.out == f"Verified stage: {stage}\n"
-    assert captured.err == ""
-
-
-def test_verify_stage_json(
-    source_stage: tuple[Path, str],
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    stage, source_id = source_stage
-
-    status = main(["verify-stage", "--stage", str(stage), "--json"])
-
-    captured = capsys.readouterr()
-    assert status == 0
-    payload = json.loads(captured.out)
-    assert set(payload) == {
-        "artifact_id",
-        "path",
-        "content_digest",
-        "inventory",
-        "verification_level",
-    }
-    assert payload["artifact_id"] == source_id
-    assert payload["path"] == str(stage)
-    assert payload["verification_level"] == "full"
-    assert len(payload["inventory"]) == 1
-    for entry in payload["inventory"]:
-        assert set(entry) == {"path", "size", "sha256"}
-    assert (
-        captured.out
-        == json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n"
-    )
-    assert captured.err == ""
-
-
-@pytest.mark.parametrize("failure", ["missing", "checksum"])
-def test_verify_stage_output_failure(
-    source_stage: tuple[Path, str],
-    failure: str,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    stage, _ = source_stage
-    output = stage / "data/source.txt"
-    if failure == "missing":
-        output.unlink()
-    else:
-        output.write_bytes(b"incorrect")
-
-    status = main(["verify-stage", "--stage", str(stage)])
-
-    captured = capsys.readouterr()
-    assert status == 4
-    assert captured.out == ""
     assert captured.err
 
 
-def test_verify_stage_malformed_metadata(
-    source_stage: tuple[Path, str],
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    stage, _ = source_stage
-    (stage / "stage.json").write_text("{", encoding="utf-8")
-
-    status = main(["verify-stage", "--stage", str(stage)])
-
-    captured = capsys.readouterr()
-    assert status == 2
-    assert captured.out == ""
-    assert captured.err
-
-
-@pytest.mark.parametrize("missing", ["stage", "metadata"])
-def test_verify_stage_not_found(
-    source_stage: tuple[Path, str],
-    missing: str,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    stage, _ = source_stage
-    if missing == "stage":
-        stage = stage.parent / "missing"
-    else:
-        (stage / "stage.json").unlink()
-
-    status = main(["verify-stage", "--stage", str(stage)])
-
-    captured = capsys.readouterr()
-    assert status == 3
-    assert captured.out == ""
-    assert captured.err
-
-
-def test_verify_stage_filesystem_error(
-    source_stage: tuple[Path, str],
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    stage, _ = source_stage
-
-    def fail_verification(*args: object, **kwargs: object) -> None:
-        raise OSError("simulated filesystem failure")
-
-    monkeypatch.setattr("dbmgr.cli.verify_stage", fail_verification)
-
-    status = main(["verify-stage", "--stage", str(stage)])
-
-    captured = capsys.readouterr()
-    assert status == 6
-    assert captured.out == ""
-    assert "simulated filesystem failure" in captured.err
-
-
-def test_verify_stage_requires_stage(capsys: pytest.CaptureFixture[str]) -> None:
+def test_top_level_help(capsys: pytest.CaptureFixture[str]) -> None:
     with pytest.raises(SystemExit) as error:
-        main(["verify-stage"])
+        main(["--help"])
 
     captured = capsys.readouterr()
-    assert error.value.code == 2
-    assert captured.out == ""
-    assert "required" in captured.err
+    assert error.value.code == 0
+    assert "{fetch,publish,resolve}" in captured.out
+    assert captured.err == ""
 
 
-@pytest.fixture
-def external_source(
-    tmp_path: Path,
-    source_stage: tuple[Path, str],
-) -> tuple[Path, Path, Path, str, Path]:
-    stage, source_id = source_stage
-    published = publish_stage(stage).path
-    manifest = json.loads((published / "manifest.json").read_text(encoding="utf-8"))
-    lockfile = {
-        "schema_version": 1,
-        "artifacts": {source_id: {"specification": manifest["specification"]}},
-        "requirements": {"source": {"acceptable": [source_id]}},
-    }
-    lock = tmp_path / "external-lock.json"
-    lock.write_text(json.dumps(lockfile), encoding="utf-8")
-    external = tmp_path.resolve() / "external"
-    shutil.copytree(published / "data", external / "data")
-    manifest_path = tmp_path.resolve() / "external-manifest.json"
-    shutil.copyfile(published / "manifest.json", manifest_path)
-    catalog = tmp_path / "catalog.json"
-    catalog.write_text(
-        json.dumps(
-            {
-                "schema_version": 1,
-                "artifacts": [
-                    {
-                        "id": source_id,
-                        "root": str(external),
-                        "manifest": str(manifest_path),
-                    }
-                ],
-            }
-        ),
-        encoding="utf-8",
-    )
-    return lock, catalog, external, source_id, published
-
-
-def test_external_resolve_and_explain_cli(
-    tmp_path: Path,
-    external_source: tuple[Path, Path, Path, str, Path],
-    capsys: pytest.CaptureFixture[str],
+def test_publish_requires_selector_before_loading_metadata(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    lock, catalog, external, source_id, _ = external_source
-    record = tmp_path / "record.json"
+    def unexpected_load(*args: object, **kwargs: object) -> None:
+        raise AssertionError("stage metadata must not be loaded without selectors")
+
+    monkeypatch.setattr(cli, "load_stage_metadata", unexpected_load)
+
+    status = main(["publish", "--stage", "missing"])
+
+    assert_failure_output(capsys, status, 2)
+
+
+@pytest.mark.parametrize("as_json", [False, True])
+def test_publish_output(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], as_json: bool
+) -> None:
+    root = tmp_path / "root"
+    stage = make_stage(root)
+    installed = root / "source" / "1"
     arguments = [
-        "--lock",
-        str(lock),
-        "--requirement",
-        "source",
-        "--root",
-        str(tmp_path / "missing-root"),
-        "--catalog",
-        str(catalog),
-    ]
-
-    assert main(["resolve", *arguments, "--record", str(record)]) == 0
-    captured = capsys.readouterr()
-    assert captured.out == f"{external / 'data'}\n"
-    assert captured.err == ""
-    result = json.loads(record.read_text(encoding="utf-8"))
-    assert result["artifact_id"] == source_id
-    assert result["source_type"] == "external"
-    assert result["location"] == str(external)
-    assert result["tool_path"] == str(external / "data")
-    assert result["verification_level"] == "manifest_and_required_paths"
-
-    assert main(["explain", *arguments, "--json"]) == 0
-    explanation = json.loads(capsys.readouterr().out)
-    assert explanation["result"] == result
-    assert len(explanation["rejections"]) == 1
-
-
-def test_managed_precedes_external_for_same_id(
-    external_source: tuple[Path, Path, Path, str, Path],
-) -> None:
-    lock, catalog, _, source_id, published = external_source
-    root = published.parents[3]
-    result = Resolver(lock, [root], [catalog]).resolve("source")
-    assert result.artifact_id == source_id
-    assert result.source_type == "managed"
-    assert result.location == published
-
-
-def test_catalog_order_and_invalid_entry_fallback(
-    tmp_path: Path,
-    external_source: tuple[Path, Path, Path, str, Path],
-) -> None:
-    lock, catalog, external, source_id, _ = external_source
-    first = tmp_path / "first.json"
-    first.write_text(
-        json.dumps(
-            {
-                "schema_version": 1,
-                "artifacts": [
-                    {
-                        "id": source_id,
-                        "root": str(tmp_path.resolve() / "missing"),
-                        "manifest": str(tmp_path.resolve() / "missing.json"),
-                    }
-                ],
-            }
-        ),
-        encoding="utf-8",
-    )
-    resolver = Resolver(lock, [], [first, catalog])
-    explanation = resolver.explain("source")
-    assert explanation.result is not None
-    assert explanation.result.location == external
-    assert explanation.result.source_type == "external"
-    assert len(explanation.rejections) == 1
-    assert explanation.rejections[0].location == tmp_path.resolve() / "missing"
-    assert resolver.resolve("source") == explanation.result
-
-
-def test_external_candidate_precedes_managed_fallback(
-    tmp_path: Path,
-    external_source: tuple[Path, Path, Path, str, Path],
-) -> None:
-    lock, catalog, external, source_id, published = external_source
-    payload = json.loads(lock.read_text(encoding="utf-8"))
-    original = payload["artifacts"][source_id]["specification"]
-    fallback = dict(original)
-    fallback["name"] = "fallback"
-    fallback_id = artifact_id(fallback)
-    payload["artifacts"][fallback_id] = {"specification": fallback}
-    payload["requirements"]["source"]["acceptable"] = [source_id, fallback_id]
-    lock.write_text(json.dumps(payload), encoding="utf-8")
-
-    root = tmp_path.resolve() / "fallback-root"
-    stage = create_stage(cast(dict[str, object], payload), fallback_id, root).path
-    (stage / "data").mkdir()
-    (stage / "data/source.txt").write_bytes(b"source fixture\n")
-    publish_stage(stage)
-
-    result = Resolver(lock, [root], [catalog]).resolve("source")
-    assert result.artifact_id == source_id
-    assert result.location == external
-    assert result.source_type == "external"
-    assert published.exists()
-
-
-@pytest.mark.parametrize("damage", ["manifest", "output", "wrong-id"])
-def test_external_invalid_candidate_is_explained(
-    tmp_path: Path,
-    external_source: tuple[Path, Path, Path, str, Path],
-    damage: str,
-) -> None:
-    lock, catalog, external, _, _ = external_source
-    manifest = tmp_path / "external-manifest.json"
-    if damage == "manifest":
-        manifest.write_text("{", encoding="utf-8")
-    elif damage == "output":
-        (external / "data/source.txt").unlink()
-    else:
-        payload = json.loads(manifest.read_text(encoding="utf-8"))
-        payload["artifact_id"] = "sha256:" + "0" * 64
-        manifest.write_text(json.dumps(payload), encoding="utf-8")
-
-    resolver = Resolver(lock, [], [catalog])
-    explanation = resolver.explain("source")
-    assert explanation.result is None
-    assert len(explanation.rejections) == 1
-    assert explanation.rejections[0].reason
-    with pytest.raises(ResolutionNotFoundError):
-        resolver.resolve("source")
-
-
-def test_invalid_catalog_is_configuration_error(
-    external_source: tuple[Path, Path, Path, str, Path],
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    lock, catalog, _, _, _ = external_source
-    catalog.write_text('{"schema_version":1,"schema_version":1}', encoding="utf-8")
-    with pytest.raises(CatalogLoadError):
-        Resolver(lock, [], [catalog])
-    assert (
-        main(
-            [
-                "resolve",
-                "--lock",
-                str(lock),
-                "--requirement",
-                "source",
-                "--catalog",
-                str(catalog),
-            ]
-        )
-        == 2
-    )
-    captured = capsys.readouterr()
-    assert captured.out == ""
-    assert captured.err
-
-
-def test_external_resolution_does_not_hash(
-    external_source: tuple[Path, Path, Path, str, Path],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    lock, catalog, external, _, _ = external_source
-
-    def forbidden(*args: object, **kwargs: object) -> None:
-        raise AssertionError("unexpected data hashing")
-
-    monkeypatch.setattr("dbmgr.verification._hash_file", forbidden)
-    (external / "data/source.txt").write_bytes(b"changed")
-    assert Resolver(lock, [], [catalog]).resolve("source").source_type == "external"
-
-
-def _register_arguments(
-    lock: Path, artifact: str, directory: Path, manifest: Path
-) -> list[str]:
-    return [
-        "register",
-        "--lock",
-        str(lock),
-        "--artifact",
-        artifact,
+        "publish",
+        "--stage",
+        str(stage),
+        "--file",
+        "standalone.txt",
         "--directory",
-        str(directory),
-        "--manifest-out",
-        str(manifest),
+        "data",
     ]
+    if as_json:
+        arguments.append("--json")
 
-
-def test_register_default_output(
-    tmp_path: Path,
-    external_source: tuple[Path, Path, Path, str, Path],
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    lock, catalog, directory, source_id, _ = external_source
-    manifest = tmp_path.resolve() / "registered.json"
-    catalog_bytes = catalog.read_bytes()
-
-    assert main(_register_arguments(lock, source_id, directory, manifest)) == 0
+    status = main(arguments)
 
     captured = capsys.readouterr()
-    assert captured.out == f"{manifest}\n"
-    assert captured.err == ""
-    validate_manifest(json.loads(manifest.read_text(encoding="utf-8")))
-    assert catalog.read_bytes() == catalog_bytes
-
-
-def test_register_json_output(
-    tmp_path: Path,
-    external_source: tuple[Path, Path, Path, str, Path],
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    lock, catalog, directory, source_id, _ = external_source
-    manifest = tmp_path.resolve() / "registered.json"
-    catalog_bytes = catalog.read_bytes()
-
-    assert (
-        main([*_register_arguments(lock, source_id, directory, manifest), "--json"])
-        == 0
-    )
-
-    captured = capsys.readouterr()
-    payload = json.loads(captured.out)
-    manifest_data = json.loads(manifest.read_text(encoding="utf-8"))
-    validate_manifest(manifest_data)
-    assert payload == {
-        "schema_version": 1,
-        "artifact_id": source_id,
-        "directory": str(directory),
-        "manifest_path": str(manifest),
-        "content_digest": manifest_data["content_digest"],
-        "source_type": "external",
-        "verification_level": "full",
-        "catalog_entry": {
-            "id": source_id,
-            "root": str(directory),
-            "manifest": str(manifest),
-        },
-    }
-    assert (
-        captured.out
-        == json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n"
-    )
-    assert captured.err == ""
-    assert catalog.read_bytes() == catalog_bytes
-
-
-def test_register_existing_manifest(
-    tmp_path: Path,
-    external_source: tuple[Path, Path, Path, str, Path],
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    lock, _, directory, source_id, _ = external_source
-    manifest = tmp_path.resolve() / "external-manifest.json"
-    original = manifest.read_bytes()
-
-    assert main(_register_arguments(lock, source_id, directory, manifest)) == 6
-
-    captured = capsys.readouterr()
-    assert captured.out == ""
-    assert captured.err
-    assert manifest.read_bytes() == original
-
-
-def test_register_unknown_artifact(
-    tmp_path: Path,
-    external_source: tuple[Path, Path, Path, str, Path],
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    lock, _, directory, source_id, _ = external_source
-    missing_id = "sha256:" + "0" * 64
-    assert missing_id != source_id
-    manifest = tmp_path.resolve() / "registered.json"
-
-    assert main(_register_arguments(lock, missing_id, directory, manifest)) == 2
-
-    captured = capsys.readouterr()
-    assert captured.out == ""
-    assert captured.err
-    assert not manifest.exists()
-
-
-def test_register_missing_lockfile(
-    tmp_path: Path,
-    external_source: tuple[Path, Path, Path, str, Path],
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    _, _, directory, source_id, _ = external_source
-    manifest = tmp_path.resolve() / "registered.json"
-
-    assert (
-        main(
-            _register_arguments(
-                tmp_path / "missing.json", source_id, directory, manifest
-            )
-        )
-        == 3
-    )
-
-    captured = capsys.readouterr()
-    assert captured.out == ""
-    assert captured.err
-    assert not manifest.exists()
-
-
-@pytest.mark.parametrize("damage", ["missing", "checksum"])
-def test_register_verification_failure(
-    tmp_path: Path,
-    external_source: tuple[Path, Path, Path, str, Path],
-    damage: str,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    lock, _, directory, source_id, _ = external_source
-    output = directory / "data/source.txt"
-    if damage == "missing":
-        output.unlink()
+    assert status == 0
+    assert installed.is_absolute()
+    if as_json:
+        expected = {
+            "schema_version": 1,
+            "status": "published",
+            "name": "source",
+            "version": "1",
+            "location": str(installed),
+        }
+        assert json.loads(captured.out) == expected
+        assert captured.out == json.dumps(
+            expected, sort_keys=True, separators=(",", ":")
+        ) + "\n"
     else:
-        output.write_bytes(b"incorrect")
-    manifest = tmp_path.resolve() / "registered.json"
+        assert captured.out == f"{installed}\n"
+    assert captured.err == ""
+    assert not stage.exists()
+    verify_managed_artifact(root, "source", "1")
 
-    assert main(_register_arguments(lock, source_id, directory, manifest)) == 4
+
+@pytest.mark.parametrize("relative", [None, "data/result.txt", "data/empty"])
+@pytest.mark.parametrize("as_json", [False, True])
+def test_resolve_output(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    relative: str | None,
+    as_json: bool,
+) -> None:
+    root = tmp_path / "root"
+    installed = install(root)
+    resolved = installed if relative is None else installed / relative
+    arguments = [
+        "resolve",
+        "--root",
+        str(root),
+        "--name",
+        "source",
+        "--version",
+        "1",
+    ]
+    if relative is not None:
+        arguments.extend(["--path", relative])
+    if as_json:
+        arguments.append("--json")
+
+    status = main(arguments)
 
     captured = capsys.readouterr()
-    assert captured.out == ""
-    assert captured.err
-    assert not manifest.exists()
+    assert status == 0
+    if as_json:
+        expected = {
+            "schema_version": 1,
+            "name": "source",
+            "version": "1",
+            "location": str(installed),
+            "path": str(resolved),
+            "verification_level": "full",
+        }
+        assert json.loads(captured.out) == expected
+        assert captured.out == json.dumps(
+            expected, sort_keys=True, separators=(",", ":")
+        ) + "\n"
+    else:
+        assert captured.out == f"{resolved}\n"
+    assert captured.err == ""
+    assert verify_managed_artifact(root, "source", "1").path == installed
 
 
-def test_register_filesystem_error(
+def test_publish_forwards_repeated_selectors(
     tmp_path: Path,
-    external_source: tuple[Path, Path, Path, str, Path],
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    lock, _, directory, source_id, _ = external_source
-    manifest = tmp_path.resolve() / "registered.json"
+    root = tmp_path / "root"
+    stage = make_stage(root)
+    (stage / "outputs" / "additional.txt").write_bytes(b"additional")
+    calls: list[tuple[str | Path, tuple[str, ...], tuple[str, ...]]] = []
 
-    def fail_registration(*args: object, **kwargs: object) -> None:
-        raise OSError("simulated filesystem failure")
+    def wrapped(
+        stage: str | Path,
+        *,
+        files: Sequence[str] = (),
+        directories: Sequence[str] = (),
+    ) -> PublicationResult:
+        calls.append((stage, tuple(files), tuple(directories)))
+        return publish_stage(stage, files=files, directories=directories)
 
-    monkeypatch.setattr("dbmgr.cli.register_external_artifact", fail_registration)
+    monkeypatch.setattr(cli, "publish_stage", wrapped)
 
-    assert main(_register_arguments(lock, source_id, directory, manifest)) == 6
+    status = main(
+        [
+            "publish",
+            "--stage",
+            str(stage),
+            "--file",
+            "standalone.txt",
+            "--file",
+            "additional.txt",
+            "--directory",
+            "data",
+        ]
+    )
 
     captured = capsys.readouterr()
-    assert captured.out == ""
-    assert "simulated filesystem failure" in captured.err
-    assert not manifest.exists()
+    assert status == 0
+    assert calls == [
+        (str(stage), ("standalone.txt", "additional.txt"), ("data",))
+    ]
+    assert captured.out == f"{root / 'source' / '1'}\n"
+    assert captured.err == ""
+    assert (root / "source" / "1" / "additional.txt").read_bytes() == b"additional"
+
+
+def test_resolve_forwards_version_order_and_path(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    root = tmp_path / "root"
+    installed = root / "source" / "custom"
+    resolved = installed / "data" / "result.txt"
+    roots: list[str | Path] = []
+    calls: list[tuple[str, tuple[str, ...], str | None]] = []
+
+    class FakeResolver:
+        def __init__(self, root: str | Path) -> None:
+            roots.append(root)
+
+        def resolve(
+            self,
+            name: str,
+            versions: Sequence[str],
+            path: str | None = None,
+        ) -> ResolutionResult:
+            calls.append((name, tuple(versions), path))
+            return ResolutionResult(
+                name="source",
+                version="custom",
+                location=installed,
+                path=resolved,
+                verification_level="full",
+            )
+
+    monkeypatch.setattr(cli, "Resolver", FakeResolver)
+
+    status = main(
+        [
+            "resolve",
+            "--root",
+            str(root),
+            "--name",
+            "source",
+            "--version",
+            "custom",
+            "--version",
+            "2",
+            "--version",
+            "10",
+            "--path",
+            "data/result.txt",
+        ]
+    )
+
+    captured = capsys.readouterr()
+    assert status == 0
+    assert roots == [str(root)]
+    assert calls == [("source", ("custom", "2", "10"), "data/result.txt")]
+    assert captured.out == f"{resolved}\n"
+    assert captured.err == ""
 
 
 @pytest.mark.parametrize(
-    "omitted", ["--lock", "--artifact", "--directory", "--manifest-out"]
+    ("failure", "expected"),
+    [
+        ("missing-declaration", 6),
+        ("invalid-declaration", 2),
+        ("missing-stage", 3),
+        ("missing-metadata", 3),
+        ("malformed-metadata", 2),
+        ("missing-output", 3),
+        ("file-type-mismatch", 4),
+        ("directory-type-mismatch", 4),
+        ("no-installation", 3),
+        ("missing-requested-path", 3),
+        ("publication-conflict", 5),
+    ],
 )
-def test_register_requires_options(
-    omitted: str,
+def test_failure_codes_and_clean_stdout(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    failure: str,
+    expected: int,
+) -> None:
+    root = tmp_path / "root"
+    if failure in {"missing-declaration", "invalid-declaration"}:
+        definition = tmp_path / "definition.json"
+        if failure == "invalid-declaration":
+            definition.write_text("{}", encoding="utf-8")
+        arguments = ["fetch", "--definition", str(definition), "--root", str(root)]
+    elif failure in {"no-installation", "missing-requested-path"}:
+        if failure == "missing-requested-path":
+            install(root)
+        arguments = [
+            "resolve",
+            "--root",
+            str(root),
+            "--name",
+            "source",
+            "--version",
+            "1",
+        ]
+        if failure == "missing-requested-path":
+            arguments.extend(["--path", "missing.txt"])
+    else:
+        if failure == "missing-stage":
+            stage = tmp_path / "missing-stage"
+        else:
+            stage = make_stage(root)
+        selector = ["--file", "standalone.txt"]
+        if failure == "missing-metadata":
+            (stage / "stage.json").unlink()
+        elif failure == "malformed-metadata":
+            (stage / "stage.json").write_text("{", encoding="utf-8")
+        elif failure == "missing-output":
+            (stage / "outputs" / "standalone.txt").unlink()
+        elif failure == "file-type-mismatch":
+            selector = ["--file", "data"]
+        elif failure == "directory-type-mismatch":
+            selector = ["--directory", "standalone.txt"]
+        elif failure == "publication-conflict":
+            install(root)
+            (stage / "outputs" / "standalone.txt").write_bytes(b"different")
+            selector.extend(["--directory", "data"])
+        arguments = ["publish", "--stage", str(stage), *selector]
+
+    status = main(arguments)
+
+    assert_failure_output(capsys, status, expected)
+
+
+def test_corrupt_preferred_installation_does_not_fall_back(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = tmp_path / "root"
+    preferred = install(root, "2")
+    fallback = install(root, "1")
+    output = preferred / "data" / "result.txt"
+    output.write_bytes(b"x" * len(b"published output"))
+
+    status = main(
+        [
+            "resolve",
+            "--root",
+            str(root),
+            "--name",
+            "source",
+            "--version",
+            "2",
+            "--version",
+            "1",
+        ]
+    )
+
+    assert_failure_output(capsys, status, 4)
+    assert (fallback / "data" / "result.txt").read_bytes() == b"published output"
+    assert verify_managed_artifact(root, "source", "1").path == fallback
+
+
+def test_publication_permission_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    options = {
-        "--lock": "lock.json",
-        "--artifact": "sha256:" + "a" * 64,
-        "--directory": "data",
-        "--manifest-out": "manifest.json",
-    }
-    arguments = [
-        item
-        for option, value in options.items()
-        if option != omitted
-        for item in (option, value)
-    ]
-    with pytest.raises(SystemExit) as error:
-        main(["register", *arguments])
+    stage = make_stage(tmp_path / "root")
+
+    def fail_publish(*args: object, **kwargs: object) -> None:
+        raise PermissionError("simulated publication permission failure")
+
+    monkeypatch.setattr(cli, "publish_stage", fail_publish)
+
+    status = main(["publish", "--stage", str(stage), "--file", "standalone.txt"])
+
+    diagnostic = assert_failure_output(capsys, status, 6)
+    assert "simulated publication permission failure" in diagnostic
+    assert stage.is_dir()
+
+
+def test_publication_exception_notes_are_reported(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    stage = make_stage(tmp_path / "root")
+    error = OSError("simulated publication failure")
+    error.add_note("first retained workspace")
+    error.add_note("second retained workspace")
+
+    def fail_publish(*args: object, **kwargs: object) -> None:
+        raise error
+
+    monkeypatch.setattr(cli, "publish_stage", fail_publish)
+
+    status = main(["publish", "--stage", str(stage), "--file", "standalone.txt"])
+
+    diagnostic = assert_failure_output(capsys, status, 6)
+    assert "simulated publication failure" in diagnostic
+    assert "first retained workspace" in diagnostic
+    assert "second retained workspace" in diagnostic
+
+
+@pytest.mark.parametrize("command", ["publish", "resolve"])
+def test_record_matches_emitted_json(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], command: str
+) -> None:
+    root = tmp_path / "root"
+    record = tmp_path / "record.json"
+    if command == "publish":
+        stage = make_stage(root)
+        arguments = [
+            "publish",
+            "--stage",
+            str(stage),
+            "--file",
+            "standalone.txt",
+            "--directory",
+            "data",
+        ]
+    else:
+        install(root)
+        arguments = [
+            "resolve",
+            "--root",
+            str(root),
+            "--name",
+            "source",
+            "--version",
+            "1",
+            "--path",
+            "data/result.txt",
+        ]
+
+    status = main([*arguments, "--record", str(record), "--json"])
 
     captured = capsys.readouterr()
-    assert error.value.code == 2
-    assert captured.out == ""
-    assert "required" in captured.err
-    assert omitted in captured.err
+    assert status == 0
+    assert json.loads(record.read_text(encoding="utf-8")) == json.loads(captured.out)
+    assert captured.err == ""
+    verify_managed_artifact(root, "source", "1")
+
+
+@pytest.mark.parametrize("command", ["publish", "resolve"])
+@pytest.mark.parametrize("failure", ["existing", "missing-parent", "inside-root"])
+def test_record_destination_failures(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    command: str,
+    failure: str,
+) -> None:
+    root = tmp_path / "root"
+    if command == "publish":
+        stage = make_stage(root)
+        arguments = [
+            "publish",
+            "--stage",
+            str(stage),
+            "--file",
+            "standalone.txt",
+            "--directory",
+            "data",
+        ]
+        before = None
+    else:
+        install(root)
+        before = verify_managed_artifact(root, "source", "1")
+        arguments = [
+            "resolve",
+            "--root",
+            str(root),
+            "--name",
+            "source",
+            "--version",
+            "1",
+        ]
+
+    if failure == "existing":
+        record = tmp_path / "existing.json"
+        record.write_bytes(b"existing record bytes")
+    elif failure == "missing-parent":
+        record = tmp_path / "missing-parent" / "record.json"
+    else:
+        record = root / "record.json"
+
+    status = main([*arguments, "--record", str(record), "--json"])
+
+    assert_failure_output(capsys, status, 6)
+    if failure == "existing":
+        assert record.read_bytes() == b"existing record bytes"
+    elif failure == "missing-parent":
+        assert not record.parent.exists()
+    else:
+        assert not record.exists()
+    if before is not None:
+        assert verify_managed_artifact(root, "source", "1") == before
+
+
+def test_record_failure_after_publication_preserves_installation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    root = tmp_path / "root"
+    stage = make_stage(root)
+    record = tmp_path / "record.json"
+    error = PermissionError("simulated record permission failure")
+
+    def fail_record(*args: object, **kwargs: object) -> None:
+        raise error
+
+    monkeypatch.setattr(cli, "write_record", fail_record)
+
+    status = main(
+        [
+            "publish",
+            "--stage",
+            str(stage),
+            "--file",
+            "standalone.txt",
+            "--directory",
+            "data",
+            "--record",
+            str(record),
+        ]
+    )
+
+    diagnostic = assert_failure_output(capsys, status, 6)
+    assert "publication succeeded" in diagnostic.lower()
+    assert "simulated record permission failure" in diagnostic
+    assert not stage.exists()
+    assert not record.exists()
+    verified = verify_managed_artifact(root, "source", "1")
+    assert verified.path == root / "source" / "1"
+    assert verified.verification_level == "full"
+
+
+def test_cleanup_failure_after_publication_preserves_installation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    root = tmp_path / "root"
+    stage = make_stage(root)
+    real_rmtree = publication.shutil.rmtree
+
+    def selective_rmtree(path: str | os.PathLike[str]) -> None:
+        if Path(path) == stage:
+            raise PermissionError("simulated stage cleanup failure")
+        real_rmtree(path)
+
+    monkeypatch.setattr(publication.shutil, "rmtree", selective_rmtree)
+
+    status = main(
+        [
+            "publish",
+            "--stage",
+            str(stage),
+            "--file",
+            "standalone.txt",
+            "--directory",
+            "data",
+        ]
+    )
+
+    diagnostic = assert_failure_output(capsys, status, 6)
+    assert "publication succeeded" in diagnostic.lower()
+    assert "simulated stage cleanup failure" in diagnostic
+    assert stage.is_dir()
+    verified = verify_managed_artifact(root, "source", "1")
+    assert verified.path == root / "source" / "1"
+    assert verified.verification_level == "full"
