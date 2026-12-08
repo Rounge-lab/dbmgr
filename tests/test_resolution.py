@@ -4,7 +4,6 @@ import shutil
 import socket
 import urllib.request
 from pathlib import Path
-from typing import cast
 
 import pytest
 
@@ -39,9 +38,7 @@ def install_artifact(root: Path, version: str, contents: bytes = CONTENTS) -> Pa
     (outputs / "data" / "empty").mkdir(parents=True, exist_ok=True)
     (outputs / "data" / "result.txt").write_bytes(contents)
     (outputs / "other.txt").write_bytes(b"other")
-    return publish_stage(
-        stage, files=("other.txt",), directories=("data",)
-    ).path
+    return publish_stage(stage, files=("other.txt",), directories=("data",)).path
 
 
 def make_symlink(link: Path, target: Path, *, directory: bool = False) -> None:
@@ -206,15 +203,17 @@ def test_missing_requested_path_does_not_fall_back(tmp_path: Path) -> None:
     install_artifact(root, "1.1")
     install_artifact(root, "1.0")
 
-    with pytest.raises(ResolutionNotFoundError):
+    with pytest.raises(FileNotFoundError, match="missing.txt") as error:
         Resolver(root).resolve(NAME, ["1.1", "1.0"], path="missing.txt")
+
+    assert str(artifact_directory(root, NAME, "1.1")) in str(error.value)
 
 
 def test_manifest_is_not_a_resolvable_output(tmp_path: Path) -> None:
     root = tmp_path / "root"
     install_artifact(root, "1.1")
 
-    with pytest.raises(ResolutionNotFoundError):
+    with pytest.raises(FileNotFoundError, match=r"manifest\.json"):
         Resolver(root).resolve(NAME, ["1.1"], path="manifest.json")
 
 
