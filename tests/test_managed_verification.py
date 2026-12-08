@@ -235,12 +235,16 @@ def _make_symlink(link: Path, target: Path, *, directory: bool = False) -> None:
     except NotImplementedError as error:
         pytest.skip(f"symlink creation unavailable: {error}")
     except OSError as error:
-        if error.errno in {
-            errno.EACCES,
-            errno.EPERM,
-            errno.ENOSYS,
-            errno.ENOTSUP,
-        } or getattr(error, "winerror", None) == 1314:
+        if (
+            error.errno
+            in {
+                errno.EACCES,
+                errno.EPERM,
+                errno.ENOSYS,
+                errno.ENOTSUP,
+            }
+            or getattr(error, "winerror", None) == 1314
+        ):
             pytest.skip(f"symlink creation unavailable: {error}")
         raise
 

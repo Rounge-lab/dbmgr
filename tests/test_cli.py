@@ -148,9 +148,10 @@ def test_publish_output(
             "location": str(installed),
         }
         assert json.loads(captured.out) == expected
-        assert captured.out == json.dumps(
-            expected, sort_keys=True, separators=(",", ":")
-        ) + "\n"
+        assert (
+            captured.out
+            == json.dumps(expected, sort_keys=True, separators=(",", ":")) + "\n"
+        )
     else:
         assert captured.out == f"{installed}\n"
     assert captured.err == ""
@@ -197,9 +198,10 @@ def test_resolve_output(
             "verification_level": "full",
         }
         assert json.loads(captured.out) == expected
-        assert captured.out == json.dumps(
-            expected, sort_keys=True, separators=(",", ":")
-        ) + "\n"
+        assert (
+            captured.out
+            == json.dumps(expected, sort_keys=True, separators=(",", ":")) + "\n"
+        )
     else:
         assert captured.out == f"{resolved}\n"
     assert captured.err == ""
@@ -243,9 +245,7 @@ def test_publish_forwards_repeated_selectors(
 
     captured = capsys.readouterr()
     assert status == 0
-    assert calls == [
-        (str(stage), ("standalone.txt", "additional.txt"), ("data",))
-    ]
+    assert calls == [(str(stage), ("standalone.txt", "additional.txt"), ("data",))]
     assert captured.out == f"{root / 'source' / '1'}\n"
     assert captured.err == ""
     assert (root / "source" / "1" / "additional.txt").read_bytes() == b"additional"

@@ -55,9 +55,10 @@ def test_valid_declaration_text(
 ) -> None:
     path = write_definition(tmp_path, declaration())
 
-    assert main(
-        ["fetch", "--definition", str(path), "--root", str(tmp_path / "root")]
-    ) == 0
+    assert (
+        main(["fetch", "--definition", str(path), "--root", str(tmp_path / "root")])
+        == 0
+    )
     assert fetch_calls == [(declaration(), str(tmp_path / "root"))]
     captured = capsys.readouterr()
     assert captured.out == f"{tmp_path / 'generated-stage'}\n"
@@ -71,16 +72,19 @@ def test_valid_declaration_json(
 ) -> None:
     path = write_definition(tmp_path, declaration())
 
-    assert main(
-        [
-            "fetch",
-            "--definition",
-            str(path),
-            "--root",
-            str(tmp_path / "root"),
-            "--json",
-        ]
-    ) == 0
+    assert (
+        main(
+            [
+                "fetch",
+                "--definition",
+                str(path),
+                "--root",
+                str(tmp_path / "root"),
+                "--json",
+            ]
+        )
+        == 0
+    )
     assert fetch_calls == [(declaration(), str(tmp_path / "root"))]
     captured = capsys.readouterr()
     assert json.loads(captured.out) == {
@@ -103,9 +107,10 @@ def test_invalid_declaration(
     definition["version"] = ""
     path = write_definition(tmp_path, definition)
 
-    assert main(
-        ["fetch", "--definition", str(path), "--root", str(tmp_path / "root")]
-    ) == 2
+    assert (
+        main(["fetch", "--definition", str(path), "--root", str(tmp_path / "root")])
+        == 2
+    )
     assert fetch_calls == []
     captured = capsys.readouterr()
     assert captured.out == ""
@@ -122,9 +127,10 @@ def test_credential_url_is_redacted(
     definition["downloads"][0]["url"] = url
     path = write_definition(tmp_path, definition)
 
-    assert main(
-        ["fetch", "--definition", str(path), "--root", str(tmp_path / "root")]
-    ) == 2
+    assert (
+        main(["fetch", "--definition", str(path), "--root", str(tmp_path / "root")])
+        == 2
+    )
     assert fetch_calls == []
     captured = capsys.readouterr()
     assert captured.out == ""
@@ -151,9 +157,10 @@ def test_legacy_definition_is_rejected(
         },
     )
 
-    assert main(
-        ["fetch", "--definition", str(path), "--root", str(tmp_path / "root")]
-    ) == 2
+    assert (
+        main(["fetch", "--definition", str(path), "--root", str(tmp_path / "root")])
+        == 2
+    )
     assert fetch_calls == []
     captured = capsys.readouterr()
     assert captured.out == ""

@@ -244,9 +244,7 @@ def test_unknown_inventory_field(source_manifest: dict[str, object]) -> None:
         "receipt.json/child",
     ],
 )
-def test_invalid_inventory_path(
-    source_manifest: dict[str, object], path: str
-) -> None:
+def test_invalid_inventory_path(source_manifest: dict[str, object], path: str) -> None:
     inventory_entries(source_manifest)[0]["path"] = path
     with pytest.raises(ManifestValidationError, match=r"\$\.inventory\[0\]\.path"):
         validate_manifest(source_manifest)

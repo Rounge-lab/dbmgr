@@ -485,9 +485,7 @@ def test_rename_failure_retains_workspaces(
     assert len(retained) == 1
     workspace = retained.pop()
     assert workspace.is_dir()
-    diagnostics = "\n".join(
-        [str(error.value), *getattr(error.value, "__notes__", [])]
-    )
+    diagnostics = "\n".join([str(error.value), *getattr(error.value, "__notes__", [])])
     assert str(stage) in diagnostics
     assert str(workspace) in diagnostics
     assert not artifact_directory(root, NAME, VERSION).exists()
