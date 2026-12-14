@@ -1,33 +1,28 @@
-"""Read-only verification of staged artifact outputs.
+"""Read-only validation of stage metadata and artifact inventories.
 
-Verification is not a race-free snapshot. Workflows must not modify staged
+Verification is not a race-free snapshot. Workflows must not modify inspected
 data concurrently with verification.
 """
 
 import hashlib
-import json
 import os
 import stat
 from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
 
-from dbmgr.identity import artifact_id, canonical_specification_bytes
+from dbmgr.definition import DefinitionValidationError, validate_definition
+from dbmgr.filesystem import _require_directory_path, _validated_absolute_path
+from dbmgr.identity import canonical_specification_bytes
 from dbmgr.loading import _parse_document
-from dbmgr.specification import (
-    SpecificationValidationError,
-    validate_acquisition,
-    validate_index_specification,
-    validate_source_specification,
-)
-from dbmgr.storage import StorageValidationError, _artifact_hex
+from dbmgr.storage import StorageValidationError
+from dbmgr.validation import validate_relative_path
 
-_RESERVED_ROOT_NAMES = frozenset({"stage.json", "manifest.json", "receipt.json"})
 _CHUNK_SIZE = 1024 * 1024
 
 
 class VerificationError(ValueError):
-    """Raised when staged output data fails verification."""
+    """Raised when artifact metadata or data fails integrity verification."""
 
 
 @dataclass(frozen=True)
@@ -38,23 +33,21 @@ class FileInventoryEntry:
 
 
 @dataclass(frozen=True)
-class StageVerificationResult:
-    artifact_id: str
-    path: Path
+class DirectoryInventoryResult:
+    directories: tuple[str, ...]
     inventory: tuple[FileInventoryEntry, ...]
-    content_digest: str
+
+
+def _validated_stage_path(stage: str | Path) -> Path:
+    return _validated_absolute_path(
+        stage,
+        label="stage",
+        error_type=StorageValidationError,
+    )
 
 
 def _check_stage_directory(stage: Path) -> None:
-    current = Path(stage.anchor)
-    components = stage.parts[1:]
-    for component in components:
-        current = current / component
-        mode = current.lstat().st_mode
-        if stat.S_ISLNK(mode):
-            raise StorageValidationError(f"{current}: stage path contains a symlink")
-        if not stat.S_ISDIR(mode):
-            raise StorageValidationError(f"{current}: stage path must be a directory")
+    _require_directory_path(stage, error_type=StorageValidationError)
 
 
 def _check_metadata_file(path: Path) -> None:
@@ -73,24 +66,33 @@ def _validate_metadata_fields(metadata: object) -> dict[str, object]:
         raise StorageValidationError("$: metadata must be an object")
 
     result = cast(dict[str, object], metadata)
-    required = {"schema_version", "artifact_id", "specification", "install_root"}
-    allowed = required | {"acquisition"}
-    for field in sorted(set(result) - allowed):
+    required = {"schema_version", "declaration", "install_root"}
+
+    if "schema_version" not in result:
+        raise StorageValidationError("$.schema_version: missing required field")
+
+    version = result["schema_version"]
+    if type(version) is not int:
+        raise StorageValidationError("$.schema_version: must be an integer")
+    if version != 2:
+        raise StorageValidationError(
+            f"$.schema_version: unsupported stage format {version}; expected 2"
+        )
+
+    for field in sorted(set(result) - required):
         raise StorageValidationError(f"$.{field}: unknown field")
     for field in sorted(required - set(result)):
         raise StorageValidationError(f"$.{field}: missing required field")
 
-    version = result["schema_version"]
-    if type(version) is not int or version != 1:
-        raise StorageValidationError("$.schema_version: must be the integer 1")
-
-    recorded_id = result["artifact_id"]
-    if not isinstance(recorded_id, str):
-        raise StorageValidationError("$.artifact_id: must be a string")
     try:
-        _artifact_hex(recorded_id)
-    except StorageValidationError as error:
-        raise StorageValidationError(f"$.artifact_id: {error}") from error
+        validate_definition(result["declaration"])
+    except DefinitionValidationError as error:
+        message = str(error)
+        if message.startswith("$"):
+            message = "$.declaration" + message[1:]
+        else:
+            message = f"$.declaration: {message}"
+        raise StorageValidationError(message) from error
 
     root = result["install_root"]
     if (
@@ -104,77 +106,25 @@ def _validate_metadata_fields(metadata: object) -> dict[str, object]:
     return result
 
 
-def _validate_specification(metadata: dict[str, object]) -> dict[str, object]:
-    value = metadata["specification"]
-    if not isinstance(value, dict):
-        raise StorageValidationError("$.specification: must be an object")
-
-    specification = cast(dict[str, object], value)
-    kind = specification.get("kind")
-    try:
-        if kind == "source":
-            validate_source_specification(specification)
-        elif kind == "index":
-            validate_index_specification(specification)
-        else:
-            raise StorageValidationError(
-                '$.specification.kind: must be either "source" or "index"'
-            )
-    except SpecificationValidationError as error:
-        message = str(error)
-        if message.startswith("$"):
-            message = "$.specification" + message[1:]
-        raise StorageValidationError(message) from error
-
-    if artifact_id(specification) != metadata["artifact_id"]:
-        raise StorageValidationError("$.artifact_id: does not match $.specification")
-
-    if "acquisition" in metadata:
-        if kind != "source":
-            raise StorageValidationError("$.acquisition: not allowed for an index")
-        files = cast(list[dict[str, object]], specification["files"])
-        paths = {cast(str, entry["path"]) for entry in files}
-        validate_acquisition(
-            metadata["acquisition"],
-            "$.acquisition",
-            paths,
-            StorageValidationError,
-        )
-
-    return specification
-
-
-def _reject_reserved_path(path: str, field: str) -> None:
-    if path.split("/", 1)[0] in _RESERVED_ROOT_NAMES:
-        raise StorageValidationError(f"{field}: uses a reserved root metadata name")
-
-
-def validate_storage_specification_paths(specification: dict[str, object]) -> None:
-    """Reject reserved root metadata names in an already validated specification.
-
-    Source file paths and declared tool and required output paths may not have
-    ``stage.json``, ``manifest.json``, or ``receipt.json`` as their first
-    component. Violations raise ``StorageValidationError``.
-    """
-
-    if specification["kind"] == "source":
-        files = cast(list[dict[str, object]], specification["files"])
-        for index, entry in enumerate(files):
-            _reject_reserved_path(
-                cast(str, entry["path"]), f"$.specification.files[{index}].path"
-            )
-
-    outputs = cast(dict[str, object], specification["outputs"])
-    tool_path = cast(dict[str, object], outputs["tool_path"])
-    _reject_reserved_path(
-        cast(str, tool_path["path"]), "$.specification.outputs.tool_path.path"
+def _validate_stage_location(stage: Path, metadata: dict[str, object]) -> None:
+    root_string = cast(str, metadata["install_root"])
+    root = _validated_absolute_path(
+        root_string,
+        label="$.install_root",
+        error_type=StorageValidationError,
     )
-    required = cast(list[dict[str, object]], outputs["required"])
-    for index, entry in enumerate(required):
-        _reject_reserved_path(
-            cast(str, entry["path"]),
-            f"$.specification.outputs.required[{index}].path",
+    if stage.parent != root / ".staging":
+        raise StorageValidationError(
+            "stage must be directly beneath the recorded installation root's "
+            ".staging directory"
         )
+
+    declaration = cast(dict[str, object], metadata["declaration"])
+    name = cast(str, declaration["name"])
+    version = cast(str, declaration["version"])
+    prefix = f"stage-{name}-{version}-"
+    if not stage.name.startswith(prefix) or len(stage.name) == len(prefix):
+        raise StorageValidationError("stage name does not match its declaration")
 
 
 def load_stage_metadata(stage: str | Path) -> dict[str, object]:
@@ -184,62 +134,18 @@ def load_stage_metadata(stage: str | Path) -> dict[str, object]:
     where applicable.
     """
 
-    stage_path = Path(stage).absolute()
+    stage_path = _validated_stage_path(stage)
     _check_stage_directory(stage_path)
     metadata_path = stage_path / "stage.json"
     _check_metadata_file(metadata_path)
     parsed = _parse_document(metadata_path, StorageValidationError)
     try:
         metadata = _validate_metadata_fields(parsed)
-        specification = _validate_specification(metadata)
-        validate_storage_specification_paths(specification)
+        _validate_stage_location(stage_path, metadata)
     except StorageValidationError as error:
         raise StorageValidationError(f"{metadata_path}: {error}") from error
 
     return metadata
-
-
-def _check_declared_path(stage: Path, relative: str, expected_type: str) -> None:
-    components = relative.split("/")
-    current = stage
-    for index, component in enumerate(components):
-        current = current / component
-        final = index == len(components) - 1
-        try:
-            mode = current.lstat().st_mode
-        except FileNotFoundError as error:
-            if final and expected_type == "prefix":
-                return
-            raise VerificationError(f"{relative}: declared path is missing") from error
-
-        if not final:
-            if not stat.S_ISDIR(mode):
-                raise VerificationError(f"{relative}: parent is not a directory")
-            continue
-
-        if expected_type == "file" and stat.S_ISREG(mode):
-            return
-        if expected_type == "directory" and stat.S_ISDIR(mode):
-            return
-        if expected_type == "prefix" and (stat.S_ISREG(mode) or stat.S_ISDIR(mode)):
-            return
-        raise VerificationError(f"{relative}: expected {expected_type}")
-
-
-def _check_declared_outputs(stage: Path, specification: dict[str, object]) -> None:
-    outputs = cast(dict[str, object], specification["outputs"])
-    required = cast(list[dict[str, object]], outputs["required"])
-    for declaration in required:
-        _check_declared_path(
-            stage,
-            cast(str, declaration["path"]),
-            cast(str, declaration["type"]),
-        )
-
-    tool_path = cast(dict[str, object], outputs["tool_path"])
-    _check_declared_path(
-        stage, cast(str, tool_path["path"]), cast(str, tool_path["type"])
-    )
 
 
 def _hash_file(path: Path, relative: str) -> FileInventoryEntry:
@@ -280,107 +186,81 @@ def _check_utf8_path(relative: str) -> None:
         ) from error
 
 
-def _walk_outputs(
-    stage: Path,
+def _walk_inventory(
+    root: Path,
     directory: Path,
     inventory: list[FileInventoryEntry],
+    directories: list[str],
     excluded_root_names: frozenset[str],
+    reserved_root_names: frozenset[str],
 ) -> None:
     for child in directory.iterdir():
-        relative = child.relative_to(stage).as_posix()
+        relative = child.relative_to(root).as_posix()
         _check_utf8_path(relative)
+        validate_relative_path(relative, relative, VerificationError)
         mode = child.lstat().st_mode
 
-        if directory == stage:
+        if directory == root:
             if child.name in excluded_root_names:
+                if not stat.S_ISREG(mode):
+                    raise VerificationError(
+                        f"{relative}: excluded metadata must be a regular file"
+                    )
                 continue
-            if child.name in _RESERVED_ROOT_NAMES:
+            if child.name in reserved_root_names:
                 raise VerificationError(f"{relative}: reserved root metadata name")
 
         if stat.S_ISDIR(mode):
-            _walk_outputs(stage, child, inventory, excluded_root_names)
+            directories.append(relative)
+            _walk_inventory(
+                root,
+                child,
+                inventory,
+                directories,
+                excluded_root_names,
+                reserved_root_names,
+            )
         elif stat.S_ISREG(mode):
             inventory.append(_hash_file(child, relative))
         else:
             raise VerificationError(f"{relative}: unsafe output entry")
 
 
-def _check_source_files(
-    specification: dict[str, object], inventory: tuple[FileInventoryEntry, ...]
-) -> None:
-    if specification["kind"] != "source":
-        return
+def inventory_directory(
+    directory: str | Path,
+    *,
+    excluded_root_names: frozenset[str] = frozenset(),
+    reserved_root_names: frozenset[str] = frozenset(),
+) -> DirectoryInventoryResult:
+    """Collect a read-only inventory, hashing every included file in full.
 
-    entries = {entry.path: entry for entry in inventory}
-    files = cast(list[dict[str, object]], specification["files"])
-    for source in files:
-        path = cast(str, source["path"])
-        expected = cast(str, source["sha256"])
-        entry = entries.get(path)
-        if entry is None:
-            raise VerificationError(f"{path}: source file is missing from inventory")
-        if entry.sha256 != expected:
-            raise VerificationError(
-                f"{path}: checksum mismatch: expected {expected}, actual {entry.sha256}"
-            )
-
-
-def _verify_output_directory(
-    directory: Path,
-    specification: dict[str, object],
-    excluded_root_names: frozenset[str],
-) -> tuple[FileInventoryEntry, ...]:
-    """Verify declared outputs and return the sorted, checksummed inventory."""
-
-    _check_declared_outputs(directory, specification)
-    entries: list[FileInventoryEntry] = []
-    _walk_outputs(directory, directory, entries, excluded_root_names)
-    inventory = tuple(sorted(entries, key=lambda entry: entry.path))
-    _check_source_files(specification, inventory)
-    return inventory
-
-
-def inventory_content_digest(inventory: tuple[FileInventoryEntry, ...]) -> str:
-    """Hash inventory entries in their supplied order using canonical JSON.
-
-    Entries are serialized as objects with path, size, and sha256 fields, with
-    sorted keys, compact separators, UTF-8 Unicode, and no trailing newline.
-    The result is prefixed with ``sha256:``. This function does not validate
-    or sort the entries.
+    Unsafe paths, symlinks, and special entries are rejected. This operation
+    is not a race-free snapshot; callers must prevent concurrent modification.
     """
 
-    payload = [
-        {"path": entry.path, "size": entry.size, "sha256": entry.sha256}
-        for entry in inventory
-    ]
-    serialized = json.dumps(
-        payload,
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=False,
-        allow_nan=False,
-    ).encode("utf-8")
-    return f"sha256:{hashlib.sha256(serialized).hexdigest()}"
-
-
-def verify_stage(stage: str | Path) -> StageVerificationResult:
-    """Verify staged outputs without modifying them or accessing the network.
-
-    This operation is not a race-free snapshot. The caller must ensure that
-    staged data is not modified concurrently.
-    """
-
-    stage_path = Path(stage).absolute()
-    metadata = load_stage_metadata(stage_path)
-    recorded_id = cast(str, metadata["artifact_id"])
-    specification = cast(dict[str, object], metadata["specification"])
-    inventory = _verify_output_directory(
-        stage_path, specification, frozenset({"stage.json"})
+    root = _validated_absolute_path(
+        directory,
+        label="directory",
+        error_type=VerificationError,
     )
+    _require_directory_path(root, error_type=VerificationError)
 
-    return StageVerificationResult(
-        artifact_id=recorded_id,
-        path=stage_path,
-        inventory=inventory,
-        content_digest=inventory_content_digest(inventory),
+    for name in excluded_root_names | reserved_root_names:
+        validate_relative_path(name, "metadata name", VerificationError)
+        if "/" in name:
+            raise VerificationError("metadata name: must be a single path component")
+
+    entries: list[FileInventoryEntry] = []
+    directories: list[str] = []
+    _walk_inventory(
+        root,
+        root,
+        entries,
+        directories,
+        excluded_root_names,
+        reserved_root_names,
+    )
+    return DirectoryInventoryResult(
+        directories=tuple(sorted(directories)),
+        inventory=tuple(sorted(entries, key=lambda entry: entry.path)),
     )

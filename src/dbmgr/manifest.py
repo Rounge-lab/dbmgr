@@ -1,23 +1,17 @@
-"""Create and validate artifact manifests without filesystem access."""
+"""Create and validate schema-2 artifact manifests without filesystem access."""
 
 from copy import deepcopy
 from typing import cast
 
-from dbmgr.identity import artifact_id, canonical_specification_bytes
-from dbmgr.specification import (
-    _SHA256_PATTERN,
-    SpecificationValidationError,
-    _validate_path,
-    validate_index_specification,
-    validate_source_specification,
+from dbmgr.definition import DefinitionValidationError, validate_definition
+from dbmgr.identity import canonical_specification_bytes
+from dbmgr.outputs import (
+    OutputSelector,
+    validate_output_inventory,
+    validate_output_selectors,
 )
-from dbmgr.storage import StorageValidationError
-from dbmgr.verification import (
-    FileInventoryEntry,
-    StageVerificationResult,
-    inventory_content_digest,
-    validate_storage_specification_paths,
-)
+from dbmgr.validation import validate_relative_path, validate_sha256
+from dbmgr.verification import DirectoryInventoryResult, FileInventoryEntry
 
 
 class ManifestValidationError(ValueError):
@@ -25,17 +19,9 @@ class ManifestValidationError(ValueError):
 
 
 _FIELDS = frozenset(
-    {
-        "schema_version",
-        "artifact_id",
-        "specification",
-        "inventory",
-        "content_digest",
-        "tool_path",
-    }
+    {"schema_version", "declaration", "outputs", "directories", "inventory"}
 )
 _INVENTORY_FIELDS = frozenset({"path", "size", "sha256"})
-_RESERVED_ROOT_NAMES = frozenset({"stage.json", "manifest.json", "receipt.json"})
 
 
 def _exact_fields(
@@ -52,47 +38,26 @@ def _exact_fields(
     return mapping
 
 
-def _validate_specification(value: object) -> dict[str, object]:
-    if not isinstance(value, dict):
-        raise ManifestValidationError("$.specification: must be an object")
-
-    specification = cast(dict[str, object], value)
-    kind = specification.get("kind")
+def _validate_declaration(value: object) -> dict[str, object]:
     try:
-        if kind == "source":
-            validate_source_specification(specification)
-        elif kind == "index":
-            validate_index_specification(specification)
-        else:
-            raise ManifestValidationError(
-                '$.specification.kind: must be either "source" or "index"'
-            )
-    except SpecificationValidationError as error:
+        validate_definition(value)
+    except DefinitionValidationError as error:
         message = str(error)
         if message.startswith("$"):
-            message = "$.specification" + message[1:]
+            message = "$.declaration" + message[1:]
+        else:
+            message = f"$.declaration: {message}"
         raise ManifestValidationError(message) from error
 
-    try:
-        validate_storage_specification_paths(specification)
-    except StorageValidationError as error:
-        raise ManifestValidationError(str(error)) from error
-
-    return specification
+    return cast(dict[str, object], value)
 
 
 def _validate_inventory_entry(value: object, index: int) -> FileInventoryEntry:
     field_path = f"$.inventory[{index}]"
     entry = _exact_fields(value, _INVENTORY_FIELDS, field_path)
-    try:
-        path = _validate_path(entry["path"], f"{field_path}.path")
-    except SpecificationValidationError as error:
-        raise ManifestValidationError(str(error)) from error
-
-    if path.split("/", 1)[0] in _RESERVED_ROOT_NAMES:
-        raise ManifestValidationError(
-            f"{field_path}.path: uses a reserved root metadata name"
-        )
+    path = validate_relative_path(
+        entry["path"], f"{field_path}.path", ManifestValidationError
+    )
 
     size = entry["size"]
     if type(size) is not int or size < 0:
@@ -100,12 +65,11 @@ def _validate_inventory_entry(value: object, index: int) -> FileInventoryEntry:
             f"{field_path}.size: must be a nonnegative integer"
         )
 
-    checksum = entry["sha256"]
-    if not isinstance(checksum, str) or not _SHA256_PATTERN.fullmatch(checksum):
-        raise ManifestValidationError(
-            f"{field_path}.sha256: must be 64 lowercase hexadecimal characters"
-        )
-
+    checksum = validate_sha256(
+        entry["sha256"],
+        f"{field_path}.sha256",
+        ManifestValidationError,
+    )
     return FileInventoryEntry(path, size, checksum)
 
 
@@ -113,108 +77,86 @@ def _validate_inventory(value: object) -> tuple[FileInventoryEntry, ...]:
     if not isinstance(value, list):
         raise ManifestValidationError("$.inventory: must be a list")
 
-    entries: list[FileInventoryEntry] = []
-    seen: set[str] = set()
-    previous: str | None = None
-    for index, item in enumerate(value):
-        entry = _validate_inventory_entry(item, index)
-        if previous is not None and entry.path <= previous:
-            raise ManifestValidationError(
-                f"$.inventory[{index}].path: paths must be strictly increasing"
-            )
-        components = entry.path.split("/")
-        for end in range(1, len(components)):
-            if "/".join(components[:end]) in seen:
-                raise ManifestValidationError(
-                    f"$.inventory[{index}].path: has a regular-file ancestor"
-                )
-        seen.add(entry.path)
-        entries.append(entry)
-        previous = entry.path
-
-    return tuple(entries)
+    return tuple(
+        _validate_inventory_entry(item, index) for index, item in enumerate(value)
+    )
 
 
-def _validate_source_inventory(
-    specification: dict[str, object], inventory: tuple[FileInventoryEntry, ...]
-) -> None:
-    if specification["kind"] != "source":
-        return
+def _validate_directories(value: object) -> tuple[str, ...]:
+    if not isinstance(value, list):
+        raise ManifestValidationError("$.directories: must be a list")
 
-    entries = {entry.path: entry for entry in inventory}
-    files = cast(list[dict[str, object]], specification["files"])
-    for index, source in enumerate(files):
-        path = cast(str, source["path"])
-        entry = entries.get(path)
-        if entry is None:
-            raise ManifestValidationError(
-                f"$.specification.files[{index}].path: source file missing from inventory"
-            )
-        if entry.sha256 != source["sha256"]:
-            raise ManifestValidationError(
-                f"$.specification.files[{index}].sha256: "
-                "does not match inventory checksum"
-            )
+    return tuple(
+        validate_relative_path(item, f"$.directories[{index}]", ManifestValidationError)
+        for index, item in enumerate(value)
+    )
 
 
 def validate_manifest(manifest: object) -> None:
-    """Validate a manifest's schema, identity, inventory, and content digest.
-
-    This operation does not access the filesystem or establish how an artifact
-    was built. The supplied object is not modified.
-    """
+    """Validate a manifest without accessing the filesystem or modifying it."""
 
     try:
         canonical_specification_bytes(manifest)
     except (TypeError, ValueError) as error:
         raise ManifestValidationError(f"$: {error}") from error
 
-    mapping = _exact_fields(manifest, _FIELDS, "$")
+    if not isinstance(manifest, dict):
+        raise ManifestValidationError("$: must be an object")
+
+    mapping = cast(dict[str, object], manifest)
+    if "schema_version" not in mapping:
+        raise ManifestValidationError("$.schema_version: missing required field")
+
     version = mapping["schema_version"]
-    if type(version) is not int or version != 1:
-        raise ManifestValidationError("$.schema_version: must be the integer 1")
-
-    specification = _validate_specification(mapping["specification"])
-    if mapping["artifact_id"] != artifact_id(specification):
-        raise ManifestValidationError("$.artifact_id: does not match specification")
-
-    inventory = _validate_inventory(mapping["inventory"])
-    outputs = cast(dict[str, object], specification["outputs"])
-    if mapping["tool_path"] != outputs["tool_path"]:
+    if type(version) is not int:
+        raise ManifestValidationError("$.schema_version: must be an integer")
+    if version != 2:
         raise ManifestValidationError(
-            "$.tool_path: does not match specification tool path"
+            f"$.schema_version: unsupported manifest format {version}; expected 2"
         )
-    if mapping["content_digest"] != inventory_content_digest(inventory):
-        raise ManifestValidationError("$.content_digest: does not match inventory")
 
-    _validate_source_inventory(specification, inventory)
+    mapping = _exact_fields(mapping, _FIELDS, "$")
+    _validate_declaration(mapping["declaration"])
+
+    selectors = validate_output_selectors(
+        mapping["outputs"], error_type=ManifestValidationError
+    )
+    sorted_outputs = [
+        {"path": selector.path, "type": selector.type} for selector in selectors
+    ]
+    if mapping["outputs"] != sorted_outputs:
+        raise ManifestValidationError("$.outputs: selectors must be sorted by path")
+
+    directories = _validate_directories(mapping["directories"])
+    inventory = _validate_inventory(mapping["inventory"])
+    validate_output_inventory(
+        selectors,
+        directories,
+        inventory,
+        error_type=ManifestValidationError,
+    )
 
 
 def create_manifest(
-    specification: object,
-    verification: StageVerificationResult,
+    declaration: object,
+    selectors: tuple[OutputSelector, ...],
+    inventory: DirectoryInventoryResult,
 ) -> dict[str, object]:
-    """Create a validated manifest from a specification and verification result.
+    """Create a validated manifest with independent copies of its inputs."""
 
-    Neither argument is modified. The returned specification and tool path
-    are independent copies of the caller's objects.
-    """
-
-    validated = _validate_specification(specification)
-    if artifact_id(validated) != verification.artifact_id:
-        raise ManifestValidationError("$.artifact_id: does not match specification")
-
-    outputs = cast(dict[str, object], validated["outputs"])
+    validated = _validate_declaration(declaration)
     manifest: dict[str, object] = {
-        "schema_version": 1,
-        "artifact_id": verification.artifact_id,
-        "specification": deepcopy(validated),
+        "schema_version": 2,
+        "declaration": deepcopy(validated),
+        "outputs": [
+            {"path": selector.path, "type": selector.type}
+            for selector in sorted(selectors, key=lambda selector: selector.path)
+        ],
+        "directories": sorted(inventory.directories),
         "inventory": [
             {"path": entry.path, "size": entry.size, "sha256": entry.sha256}
-            for entry in verification.inventory
+            for entry in sorted(inventory.inventory, key=lambda entry: entry.path)
         ],
-        "content_digest": verification.content_digest,
-        "tool_path": deepcopy(outputs["tool_path"]),
     }
     validate_manifest(manifest)
     return manifest

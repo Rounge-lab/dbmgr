@@ -5,6 +5,7 @@ on the shared filesystem used by their site.
 """
 
 import errno
+import hashlib
 import importlib
 import os
 import stat
@@ -14,37 +15,26 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
-from dbmgr.storage import StorageValidationError, _artifact_hex
+from dbmgr.filesystem import (
+    _create_directory_path as _filesystem_create_directory_path,
+)
+from dbmgr.filesystem import (
+    _require_directory as _filesystem_require_directory,
+)
+from dbmgr.filesystem import _validated_absolute_path
+from dbmgr.identity import canonical_specification_bytes
+from dbmgr.storage import StorageValidationError
+from dbmgr.validation import validate_name_or_version
 
 _RETRY_DELAY_SECONDS = 0.05
 
 
 def _require_directory(path: Path) -> None:
-    mode = path.lstat().st_mode
-    if not stat.S_ISDIR(mode):
-        raise StorageValidationError(f"{path}: expected a nonsymlink directory")
+    _filesystem_require_directory(path, error_type=StorageValidationError)
 
 
 def _create_directory_path(path: Path) -> None:
-    """Create missing components and reject symlinks or nondirectories."""
-
-    absolute = path.absolute()
-    if ".." in absolute.parts:
-        raise StorageValidationError(f"{path}: traversal components are not allowed")
-
-    current = Path(absolute.anchor)
-    _require_directory(current)
-    for component in absolute.parts[1:]:
-        current = current / component
-        try:
-            _require_directory(current)
-        except FileNotFoundError:
-            try:
-                current.mkdir()
-            except FileExistsError:
-                # Another publisher may have created the component.
-                pass
-            _require_directory(current)
+    _filesystem_create_directory_path(path, error_type=StorageValidationError)
 
 
 def _check_existing_lock_file(path: Path) -> None:
@@ -109,11 +99,24 @@ def _release_lock(descriptor: int, backend_name: str, backend: Any) -> None:
 
 
 @contextmanager
-def artifact_publication_lock(root: Path, artifact_id: str) -> Iterator[None]:
-    """Hold the permanent advisory lock for an artifact until context exit."""
+def artifact_publication_lock(
+    root: str | Path, name: str, version: str
+) -> Iterator[None]:
+    """Hold the permanent advisory lock for a name/version until context exit."""
 
-    digest = _artifact_hex(artifact_id)
-    lock_directory = root / ".locks"
+    root_path = _validated_absolute_path(
+        root, label="root", error_type=StorageValidationError
+    )
+    validated_name = validate_name_or_version(name, "name", StorageValidationError)
+    validated_version = validate_name_or_version(
+        version, "version", StorageValidationError
+    )
+    digest = hashlib.sha256(
+        canonical_specification_bytes(
+            {"name": validated_name, "version": validated_version}
+        )
+    ).hexdigest()
+    lock_directory = root_path / ".locks"
     _create_directory_path(lock_directory)
     lock_path = lock_directory / f"{digest}.lock"
     _check_existing_lock_file(lock_path)

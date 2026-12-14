@@ -1,215 +1,164 @@
 import hashlib
-import json
 from copy import deepcopy
-from pathlib import Path
 from typing import cast
 
 import pytest
 
-from dbmgr.identity import artifact_id
 from dbmgr.manifest import ManifestValidationError, create_manifest, validate_manifest
-from dbmgr.storage import create_stage
-from dbmgr.verification import (
-    FileInventoryEntry,
-    StageVerificationResult,
-    inventory_content_digest,
-    verify_stage,
-)
+from dbmgr.outputs import OutputSelector
+from dbmgr.verification import DirectoryInventoryResult, FileInventoryEntry
 
 SOURCE_BYTES = b"source fixture\n"
 SOURCE_HASH = hashlib.sha256(SOURCE_BYTES).hexdigest()
 
 
-def source_specification(origin: str = "upstream") -> dict[str, object]:
+def declaration() -> dict[str, object]:
     return {
-        "schema_version": 1,
-        "kind": "source",
         "name": "source",
-        "release": "1",
-        "files": [
+        "version": "1",
+        "downloads": [
             {
-                "path": "data/source.txt",
+                "path": "input.txt",
+                "url": "https://example.org/input.txt",
                 "sha256": SOURCE_HASH,
-                "checksum_origin": origin,
             }
         ],
-        "outputs": {
-            "tool_path": {"path": "data", "type": "directory"},
-            "required": [{"path": "data/source.txt", "type": "file"}],
-        },
     }
 
 
-def index_specification(source_id: str) -> dict[str, object]:
-    return {
-        "schema_version": 1,
-        "kind": "index",
-        "name": "index",
-        "release": "1",
-        "inputs": [{"name": "source", "artifact_id": source_id}],
-        "builder": {"name": "builder", "version": "1", "parameters": {}},
-        "outputs": {
-            "tool_path": {"path": "data/index", "type": "prefix"},
-            "required": [{"path": "data/index.bin", "type": "file"}],
-        },
+def data_inventory() -> DirectoryInventoryResult:
+    contents = {
+        "data/manifest.json": b"nested manifest",
+        "data/receipt.json": b"nested receipt",
+        "data/result.txt": b"transformed output",
+        "data/stage.json": b"nested stage",
+        "data/\u00e9.txt": b"unicode",
     }
-
-
-def stage_result(
-    tmp_path: Path,
-    specification: dict[str, object],
-    contents: dict[str, bytes],
-    source: dict[str, object] | None = None,
-) -> StageVerificationResult:
-    selected_id = artifact_id(specification)
-    artifacts: dict[str, object] = {
-        selected_id: {"specification": specification},
-    }
-    if source is not None:
-        artifacts[artifact_id(source)] = {"specification": source}
-    lockfile: dict[str, object] = {
-        "schema_version": 1,
-        "artifacts": artifacts,
-        "requirements": {"selected": {"acceptable": [selected_id]}},
-    }
-    stage = create_stage(lockfile, selected_id, tmp_path.resolve() / "root").path
-    for relative, data in contents.items():
-        path = stage / relative
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(data)
-    return verify_stage(stage)
-
-
-def independent_digest(inventory: object) -> str:
-    data = json.dumps(
-        inventory,
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=False,
-        allow_nan=False,
-    ).encode("utf-8")
-    return "sha256:" + hashlib.sha256(data).hexdigest()
-
-
-def refresh_digest(manifest: dict[str, object]) -> None:
-    manifest["content_digest"] = independent_digest(manifest["inventory"])
+    entries = tuple(
+        FileInventoryEntry(path, len(data), hashlib.sha256(data).hexdigest())
+        for path, data in sorted(contents.items())
+    )
+    return DirectoryInventoryResult(
+        directories=("data", "data/empty"),
+        inventory=entries,
+    )
 
 
 def inventory_entries(manifest: dict[str, object]) -> list[dict[str, object]]:
     return cast(list[dict[str, object]], manifest["inventory"])
 
 
-@pytest.fixture
-def source_manifest(tmp_path: Path) -> dict[str, object]:
-    specification = source_specification()
-    result = stage_result(tmp_path, specification, {"data/source.txt": SOURCE_BYTES})
-    return create_manifest(specification, result)
-
-
-@pytest.fixture
-def index_manifest(tmp_path: Path) -> dict[str, object]:
-    source = source_specification()
-    specification = index_specification(artifact_id(source))
-    result = stage_result(
-        tmp_path,
-        specification,
-        {"data/index.bin": b"index"},
-        source,
+def two_file_manifest() -> dict[str, object]:
+    return create_manifest(
+        declaration(),
+        (
+            OutputSelector("z/result", "file"),
+            OutputSelector("a/result", "file"),
+        ),
+        DirectoryInventoryResult(
+            directories=("z", "a"),
+            inventory=(
+                FileInventoryEntry("z/result", 1, hashlib.sha256(b"z").hexdigest()),
+                FileInventoryEntry("a/result", 1, hashlib.sha256(b"a").hexdigest()),
+            ),
+        ),
     )
-    return create_manifest(specification, result)
 
 
-@pytest.mark.parametrize("origin", ["upstream", "local"])
-def test_create_source_manifest(tmp_path: Path, origin: str) -> None:
-    specification = source_specification(origin)
-    result = stage_result(
-        tmp_path,
-        specification,
-        {
-            "data/source.txt": SOURCE_BYTES,
-            "data/manifest.json": b"nested manifest",
-            "data/receipt.json": b"nested receipt",
-            "data/stage.json": b"nested stage",
-            "data/\u00e9.txt": b"unicode",
-        },
+@pytest.fixture
+def source_manifest() -> dict[str, object]:
+    return create_manifest(
+        declaration(),
+        (OutputSelector("data", "directory"),),
+        data_inventory(),
     )
-    original_specification = deepcopy(specification)
-    original_result = deepcopy(result)
 
-    manifest = create_manifest(specification, result)
+
+def test_create_source_manifest() -> None:
+    source = declaration()
+    selectors = (OutputSelector("data", "directory"),)
+    inventory = data_inventory()
+    original_source = deepcopy(source)
+    original_selectors = deepcopy(selectors)
+    original_inventory = deepcopy(inventory)
+
+    manifest = create_manifest(source, selectors, inventory)
     original_manifest = deepcopy(manifest)
     validate_manifest(manifest)
 
-    assert specification == original_specification
-    assert result == original_result
+    assert source == original_source
+    assert selectors == original_selectors
+    assert inventory == original_inventory
     assert manifest == original_manifest
     assert set(manifest) == {
         "schema_version",
-        "artifact_id",
-        "specification",
+        "declaration",
+        "outputs",
+        "directories",
         "inventory",
-        "content_digest",
-        "tool_path",
     }
-    assert manifest["artifact_id"] == artifact_id(specification)
-    assert manifest["specification"] == specification
-    outputs = cast(dict[str, object], specification["outputs"])
-    assert manifest["tool_path"] == outputs["tool_path"]
+    assert manifest["schema_version"] == 2
+    assert manifest["declaration"] == original_source
+    assert manifest["outputs"] == [{"path": "data", "type": "directory"}]
+    assert manifest["directories"] == ["data", "data/empty"]
     entries = inventory_entries(manifest)
     assert all(set(entry) == {"path", "size", "sha256"} for entry in entries)
     assert [entry["path"] for entry in entries] == [
         "data/manifest.json",
         "data/receipt.json",
-        "data/source.txt",
+        "data/result.txt",
         "data/stage.json",
         "data/\u00e9.txt",
     ]
-    assert manifest["content_digest"] == independent_digest(entries)
 
-    outputs_tool = cast(dict[str, object], outputs["tool_path"])
-    outputs_tool["path"] = "changed"
+    downloads = cast(list[dict[str, object]], source["downloads"])
+    downloads[0]["url"] = "https://example.org/changed.txt"
     assert manifest == original_manifest
-    copied_specification = cast(dict[str, object], manifest["specification"])
-    copied_outputs = cast(dict[str, object], copied_specification["outputs"])
-    copied_tool = cast(dict[str, object], copied_outputs["tool_path"])
-    copied_tool["path"] = "another"
-    assert manifest["tool_path"] == original_manifest["tool_path"]
+
+    manifest_declaration = cast(dict[str, object], manifest["declaration"])
+    manifest_downloads = cast(
+        list[dict[str, object]], manifest_declaration["downloads"]
+    )
+    manifest_downloads[0]["path"] = "changed.txt"
+    assert downloads[0]["path"] == "input.txt"
 
 
-def test_create_index_manifest(index_manifest: dict[str, object]) -> None:
-    validate_manifest(index_manifest)
-    specification = cast(dict[str, object], index_manifest["specification"])
-    assert specification["kind"] == "index"
-    assert index_manifest["artifact_id"] == artifact_id(specification)
-    outputs = cast(dict[str, object], specification["outputs"])
-    assert index_manifest["tool_path"] == outputs["tool_path"]
-    assert index_manifest["content_digest"] == independent_digest(
-        index_manifest["inventory"]
+def test_empty_directory_inventory() -> None:
+    manifest = create_manifest(
+        declaration(),
+        (OutputSelector("empty", "directory"),),
+        DirectoryInventoryResult(directories=("empty",), inventory=()),
     )
 
-
-def test_empty_index_inventory() -> None:
-    specification = index_specification(artifact_id(source_specification()))
-    specification["outputs"] = {
-        "tool_path": {"path": "data", "type": "directory"},
-        "required": [{"path": "data", "type": "directory"}],
-    }
-    inventory: tuple[FileInventoryEntry, ...] = ()
-    result = StageVerificationResult(
-        artifact_id(specification),
-        Path("unused"),
-        inventory,
-        inventory_content_digest(inventory),
-    )
-    manifest = create_manifest(specification, result)
     assert manifest["inventory"] == []
+    assert manifest["directories"] == ["empty"]
+    validate_manifest(manifest)
+
+
+def test_constructor_sorts_selectors_and_inventory() -> None:
+    manifest = two_file_manifest()
+
+    assert manifest["outputs"] == [
+        {"path": "a/result", "type": "file"},
+        {"path": "z/result", "type": "file"},
+    ]
+    assert manifest["directories"] == ["a", "z"]
+    assert [entry["path"] for entry in inventory_entries(manifest)] == [
+        "a/result",
+        "z/result",
+    ]
     validate_manifest(manifest)
 
 
 def test_mapping_key_order_is_irrelevant(source_manifest: dict[str, object]) -> None:
     reordered = dict(reversed(list(source_manifest.items())))
-    specification = cast(dict[str, object], reordered["specification"])
-    reordered["specification"] = dict(reversed(list(specification.items())))
+    source = cast(dict[str, object], reordered["declaration"])
+    reordered_source = dict(reversed(list(source.items())))
+    downloads = cast(list[dict[str, object]], reordered_source["downloads"])
+    reordered_source["downloads"] = [
+        dict(reversed(list(download.items()))) for download in downloads
+    ]
+    reordered["declaration"] = reordered_source
     entries = inventory_entries(reordered)
     reordered["inventory"] = [dict(reversed(list(entry.items()))) for entry in entries]
     validate_manifest(reordered)
@@ -217,14 +166,7 @@ def test_mapping_key_order_is_irrelevant(source_manifest: dict[str, object]) -> 
 
 @pytest.mark.parametrize(
     "field",
-    [
-        "schema_version",
-        "artifact_id",
-        "specification",
-        "inventory",
-        "content_digest",
-        "tool_path",
-    ],
+    ["schema_version", "declaration", "outputs", "directories", "inventory"],
 )
 def test_missing_manifest_field(source_manifest: dict[str, object], field: str) -> None:
     del source_manifest[field]
@@ -237,15 +179,13 @@ def test_missing_manifest_field(source_manifest: dict[str, object], field: str) 
     [
         ("extra", "value"),
         ("schema_version", True),
-        ("schema_version", 2),
-        ("artifact_id", "invalid"),
-        ("artifact_id", "sha256:" + "0" * 64),
-        ("specification", {}),
-        ("specification", {"kind": "other"}),
-        ("tool_path", {"path": "data", "type": "file"}),
+        ("schema_version", "2"),
+        ("declaration", {}),
+        ("declaration", {"name": "source"}),
+        ("outputs", {}),
+        ("outputs", []),
+        ("directories", {}),
         ("inventory", {}),
-        ("content_digest", "invalid"),
-        ("content_digest", "sha256:" + "0" * 64),
     ],
 )
 def test_invalid_manifest_field(
@@ -256,19 +196,31 @@ def test_invalid_manifest_field(
         validate_manifest(source_manifest)
 
 
+@pytest.mark.parametrize("version", [1, 3])
+def test_unsupported_manifest_schema(
+    source_manifest: dict[str, object], version: int
+) -> None:
+    source_manifest["schema_version"] = version
+    with pytest.raises(
+        ManifestValidationError,
+        match=f"unsupported manifest format {version}; expected 2",
+    ):
+        validate_manifest(source_manifest)
+
+
 @pytest.mark.parametrize("field", ["path", "size", "sha256"])
-def test_missing_inventory_field(index_manifest: dict[str, object], field: str) -> None:
-    del inventory_entries(index_manifest)[0][field]
-    refresh_digest(index_manifest)
+def test_missing_inventory_field(
+    source_manifest: dict[str, object], field: str
+) -> None:
+    del inventory_entries(source_manifest)[0][field]
     with pytest.raises(ManifestValidationError, match="missing required field"):
-        validate_manifest(index_manifest)
+        validate_manifest(source_manifest)
 
 
-def test_unknown_inventory_field(index_manifest: dict[str, object]) -> None:
-    inventory_entries(index_manifest)[0]["extra"] = "value"
-    refresh_digest(index_manifest)
+def test_unknown_inventory_field(source_manifest: dict[str, object]) -> None:
+    inventory_entries(source_manifest)[0]["extra"] = "value"
     with pytest.raises(ManifestValidationError, match="unknown field"):
-        validate_manifest(index_manifest)
+        validate_manifest(source_manifest)
 
 
 @pytest.mark.parametrize(
@@ -292,31 +244,28 @@ def test_unknown_inventory_field(index_manifest: dict[str, object]) -> None:
         "receipt.json/child",
     ],
 )
-def test_invalid_inventory_path(index_manifest: dict[str, object], path: str) -> None:
-    inventory_entries(index_manifest)[0]["path"] = path
-    refresh_digest(index_manifest)
+def test_invalid_inventory_path(source_manifest: dict[str, object], path: str) -> None:
+    inventory_entries(source_manifest)[0]["path"] = path
     with pytest.raises(ManifestValidationError, match=r"\$\.inventory\[0\]\.path"):
-        validate_manifest(index_manifest)
+        validate_manifest(source_manifest)
 
 
 @pytest.mark.parametrize("size", [-1, True, "1", None, 1.5])
 def test_invalid_inventory_size(
-    index_manifest: dict[str, object], size: object
+    source_manifest: dict[str, object], size: object
 ) -> None:
-    inventory_entries(index_manifest)[0]["size"] = size
-    refresh_digest(index_manifest)
+    inventory_entries(source_manifest)[0]["size"] = size
     with pytest.raises(ManifestValidationError):
-        validate_manifest(index_manifest)
+        validate_manifest(source_manifest)
 
 
 @pytest.mark.parametrize("checksum", ["", "A" * 64, "a" * 63, "g" * 64, None])
 def test_invalid_inventory_checksum(
-    index_manifest: dict[str, object], checksum: object
+    source_manifest: dict[str, object], checksum: object
 ) -> None:
-    inventory_entries(index_manifest)[0]["sha256"] = checksum
-    refresh_digest(index_manifest)
+    inventory_entries(source_manifest)[0]["sha256"] = checksum
     with pytest.raises(ManifestValidationError, match=r"\$\.inventory\[0\]\.sha256"):
-        validate_manifest(index_manifest)
+        validate_manifest(source_manifest)
 
 
 @pytest.mark.parametrize(
@@ -329,84 +278,146 @@ def test_invalid_inventory_checksum(
     ],
 )
 def test_inventory_order_and_file_ancestors(
-    index_manifest: dict[str, object], paths: list[str]
+    source_manifest: dict[str, object], paths: list[str]
 ) -> None:
-    index_manifest["inventory"] = [
+    source_manifest["inventory"] = [
         {"path": path, "size": 0, "sha256": "a" * 64} for path in paths
     ]
-    refresh_digest(index_manifest)
-    with pytest.raises(ManifestValidationError, match=r"\$\.inventory"):
-        validate_manifest(index_manifest)
-
-
-@pytest.mark.parametrize("failure", ["missing", "checksum"])
-def test_source_inventory_must_match(
-    source_manifest: dict[str, object], failure: str
-) -> None:
-    if failure == "missing":
-        source_manifest["inventory"] = []
-    else:
-        inventory_entries(source_manifest)[0]["sha256"] = "0" * 64
-    refresh_digest(source_manifest)
-    with pytest.raises(ManifestValidationError, match=r"\$\.specification\.files"):
+    with pytest.raises(ManifestValidationError):
         validate_manifest(source_manifest)
 
 
-@pytest.mark.parametrize("field", ["source", "required", "tool"])
-def test_reserved_specification_path(
-    source_manifest: dict[str, object], field: str
+def test_transformed_outputs_are_independent_of_downloads(
+    source_manifest: dict[str, object],
 ) -> None:
-    specification = cast(dict[str, object], source_manifest["specification"])
-    outputs = cast(dict[str, object], specification["outputs"])
-    if field == "source":
-        files = cast(list[dict[str, object]], specification["files"])
-        files[0]["path"] = "stage.json/file"
-    elif field == "required":
-        required = cast(list[dict[str, object]], outputs["required"])
-        required[0]["path"] = "manifest.json/file"
-    else:
-        tool = cast(dict[str, object], outputs["tool_path"])
-        tool["path"] = "receipt.json/file"
-        source_manifest["tool_path"] = deepcopy(tool)
-    source_manifest["artifact_id"] = artifact_id(specification)
-    with pytest.raises(ManifestValidationError, match="reserved"):
+    validate_manifest(source_manifest)
+    entries = inventory_entries(source_manifest)
+    assert "input.txt" not in [entry["path"] for entry in entries]
+    result = next(entry for entry in entries if entry["path"] == "data/result.txt")
+    assert result["sha256"] != SOURCE_HASH
+
+
+@pytest.mark.parametrize("path", ["manifest.json", "stage.json", "receipt.json"])
+def test_reserved_names_are_allowed_for_inputs(path: str) -> None:
+    source = declaration()
+    downloads = cast(list[dict[str, object]], source["downloads"])
+    downloads[0]["path"] = path
+
+    manifest = create_manifest(
+        source,
+        (OutputSelector("data", "directory"),),
+        data_inventory(),
+    )
+
+    validate_manifest(manifest)
+
+
+@pytest.mark.parametrize(
+    "directories",
+    [
+        ["data/empty", "data"],
+        ["data", "data", "data/empty"],
+        ["data/empty"],
+        ["data", "data/empty", "outside"],
+    ],
+)
+def test_invalid_directory_inventory(
+    source_manifest: dict[str, object], directories: list[str]
+) -> None:
+    source_manifest["directories"] = directories
+    with pytest.raises(ManifestValidationError):
         validate_manifest(source_manifest)
+
+
+@pytest.mark.parametrize(
+    "outputs",
+    [
+        [
+            {"path": "data", "type": "directory"},
+            {"path": "data", "type": "directory"},
+        ],
+        [
+            {"path": "data", "type": "directory"},
+            {"path": "data/result.txt", "type": "file"},
+        ],
+        [{"path": "data", "type": "unknown"}],
+        [{"path": "missing", "type": "file"}],
+        [{"path": "data", "type": "file"}],
+    ],
+)
+def test_invalid_selectors(
+    source_manifest: dict[str, object], outputs: list[dict[str, str]]
+) -> None:
+    source_manifest["outputs"] = outputs
+    with pytest.raises(ManifestValidationError):
+        validate_manifest(source_manifest)
+
+
+def test_unsorted_loaded_selectors_are_rejected() -> None:
+    manifest = two_file_manifest()
+    validate_manifest(manifest)
+    outputs = cast(list[dict[str, object]], manifest["outputs"])
+    manifest["outputs"] = list(reversed(outputs))
+
+    with pytest.raises(ManifestValidationError):
+        validate_manifest(manifest)
+
+
+def test_unselected_data_is_rejected(source_manifest: dict[str, object]) -> None:
+    source_manifest["outputs"] = [{"path": "data/result.txt", "type": "file"}]
+
+    with pytest.raises(ManifestValidationError):
+        validate_manifest(source_manifest)
+
+
+@pytest.mark.parametrize(
+    "inventory",
+    [
+        DirectoryInventoryResult(
+            directories=("data",),
+            inventory=(FileInventoryEntry("data/result", -1, "a" * 64),),
+        ),
+        DirectoryInventoryResult(
+            directories=("data",),
+            inventory=(FileInventoryEntry("data/result", 0, "invalid"),),
+        ),
+        DirectoryInventoryResult(
+            directories=("data",),
+            inventory=(
+                FileInventoryEntry("data/result", 0, "a" * 64),
+                FileInventoryEntry("data/result", 0, "a" * 64),
+            ),
+        ),
+        DirectoryInventoryResult(
+            directories=("data",),
+            inventory=(FileInventoryEntry("data", 0, "a" * 64),),
+        ),
+        DirectoryInventoryResult(
+            directories=("data",),
+            inventory=(FileInventoryEntry("outside.txt", 0, "a" * 64),),
+        ),
+    ],
+)
+def test_invalid_constructor_inventories(inventory: DirectoryInventoryResult) -> None:
+    with pytest.raises(ManifestValidationError):
+        create_manifest(
+            declaration(),
+            (OutputSelector("data", "directory"),),
+            inventory,
+        )
 
 
 @pytest.mark.parametrize("failure", ["float", "key", "unicode", "cycle"])
 def test_invalid_canonical_domain(
-    index_manifest: dict[str, object], failure: str
+    source_manifest: dict[str, object], failure: str
 ) -> None:
     if failure == "float":
-        index_manifest["extra"] = 1.5
+        source_manifest["extra"] = 1.5
     elif failure == "key":
-        cast(dict[object, object], index_manifest)[1] = "value"
+        cast(dict[object, object], source_manifest)[1] = "value"
     elif failure == "unicode":
-        index_manifest["extra"] = "\ud800"
+        source_manifest["extra"] = "\ud800"
     else:
-        index_manifest["extra"] = index_manifest
+        source_manifest["extra"] = source_manifest
     with pytest.raises(ManifestValidationError):
-        validate_manifest(index_manifest)
-
-
-@pytest.mark.parametrize("failure", ["artifact_id", "order", "digest"])
-def test_create_rejects_untrusted_verification(
-    index_manifest: dict[str, object], failure: str
-) -> None:
-    specification = cast(dict[str, object], index_manifest["specification"])
-    entries = (
-        FileInventoryEntry("data/a", 0, "a" * 64),
-        FileInventoryEntry("data/b", 0, "b" * 64),
-    )
-    recorded_id = artifact_id(specification)
-    if failure == "artifact_id":
-        recorded_id = "sha256:" + "0" * 64
-    elif failure == "order":
-        entries = tuple(reversed(entries))
-    digest = inventory_content_digest(entries)
-    if failure == "digest":
-        digest = "sha256:" + "0" * 64
-    result = StageVerificationResult(recorded_id, Path("unused"), entries, digest)
-
-    with pytest.raises(ManifestValidationError):
-        create_manifest(specification, result)
+        validate_manifest(source_manifest)

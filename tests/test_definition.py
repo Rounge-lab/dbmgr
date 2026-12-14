@@ -1,3 +1,4 @@
+import re
 from copy import deepcopy
 from typing import Any
 
@@ -6,178 +7,224 @@ import pytest
 from dbmgr.definition import DefinitionValidationError, validate_definition
 
 
-def source_definition() -> dict[str, Any]:
+def declaration() -> dict[str, Any]:
     return {
-        "schema_version": 1,
-        "kind": "source",
         "name": "example-source",
-        "release": "1.8.0",
-        "files": [
+        "version": "1.8.0",
+        "downloads": [
             {
                 "path": "data/sequences.fasta.gz",
+                "url": "https://example.org/sequences.fasta.gz",
                 "sha256": "a" * 64,
-                "checksum_origin": "upstream",
             }
         ],
-        "outputs": {
-            "tool_path": {"path": "data", "type": "directory"},
-            "required": [
-                {"path": "data/sequences.fasta.gz", "type": "file"},
-            ],
-        },
     }
 
 
-def index_definition() -> dict[str, Any]:
-    return {
-        "schema_version": 1,
-        "kind": "index",
-        "name": "example-tool-x-index",
-        "release": "1.8.0",
-        "inputs": [{"name": "sequences", "artifact": "example-source"}],
-        "builder": {
-            "name": "tool-x",
-            "version": "2.4",
-            "parameters": {"mode": "sensitive"},
-        },
-        "constraints": {"index_format": "tool-x-v2"},
-        "outputs": {
-            "tool_path": {"path": "data/index", "type": "prefix"},
-            "required": [
-                {"path": "data/index.lookup", "type": "file"},
-                {"path": "data/index.data", "type": "file"},
-            ],
-        },
-    }
+def test_valid_single_download() -> None:
+    assert validate_definition(declaration()) is None
 
 
-def test_validates_source_definition() -> None:
-    validate_definition(source_definition())
+def test_valid_multiple_downloads_preserve_input() -> None:
+    definition = declaration()
+    definition["downloads"].append(
+        {
+            "path": "data/other/file",
+            "url": "https://example.org/other",
+            "sha256": "b" * 64,
+        }
+    )
+    original = deepcopy(definition)
+
+    assert validate_definition(definition) is None
+    assert definition == original
 
 
-def test_validates_source_acquisition() -> None:
-    definition = source_definition()
-    definition["acquisition"] = {
-        "files": [
-            {
-                "path": "data/sequences.fasta.gz",
-                "urls": ["https://example.org/sequences.fasta.gz"],
-            }
-        ]
-    }
+@pytest.mark.parametrize("field", ["name", "version", "downloads"])
+def test_missing_top_level_field(field: str) -> None:
+    definition = declaration()
+    del definition[field]
 
-    validate_definition(definition)
+    with pytest.raises(DefinitionValidationError) as error:
+        validate_definition(definition)
+
+    assert str(error.value) == f"$.{field}: missing required field"
+
+
+@pytest.mark.parametrize("field", ["path", "url", "sha256"])
+def test_missing_download_field(field: str) -> None:
+    definition = declaration()
+    del definition["downloads"][0][field]
+
+    with pytest.raises(DefinitionValidationError) as error:
+        validate_definition(definition)
+
+    assert str(error.value) == f"$.downloads[0].{field}: missing required field"
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_unknown_field(nested: bool) -> None:
+    definition = declaration()
+    target = definition["downloads"][0] if nested else definition
+    target["unknown"] = "value"
+    field_path = "$.downloads[0].unknown" if nested else "$.unknown"
+
+    with pytest.raises(DefinitionValidationError) as error:
+        validate_definition(definition)
+
+    assert str(error.value) == f"{field_path}: unknown field"
+
+
+@pytest.mark.parametrize("value", [None, [], "declaration", 1, True])
+def test_nonobject_declaration(value: object) -> None:
+    with pytest.raises(DefinitionValidationError, match=r"^\$:"):
+        validate_definition(value)
+
+
+@pytest.mark.parametrize("value", [None, [], "download", 1, True])
+def test_nonobject_download(value: object) -> None:
+    definition = declaration()
+    definition["downloads"] = [value]
+
+    with pytest.raises(DefinitionValidationError) as error:
+        validate_definition(definition)
+
+    assert str(error.value) == "$.downloads[0]: must be an object"
+
+
+@pytest.mark.parametrize("field", ["name", "version"])
+@pytest.mark.parametrize("value", ["", ".hidden", "../x", "a/b", 1, True, None])
+def test_invalid_name_or_version(field: str, value: object) -> None:
+    definition = declaration()
+    definition[field] = value
+
+    with pytest.raises(DefinitionValidationError) as error:
+        validate_definition(definition)
+
+    assert str(error.value).startswith(f"$.{field}:")
+
+
+@pytest.mark.parametrize("value", [None, {}, "download", 1, True, []])
+def test_invalid_downloads(value: object) -> None:
+    definition = declaration()
+    definition["downloads"] = value
+
+    with pytest.raises(DefinitionValidationError) as error:
+        validate_definition(definition)
+
+    assert str(error.value) == "$.downloads: must be a nonempty list"
 
 
 @pytest.mark.parametrize(
-    ("acquisition", "message"),
+    "path",
     [
-        ({"files": []}, "nonempty list"),
-        (
-            {"files": [{"path": "other.file", "urls": ["https://example.org/file"]}]},
-            "must match a path declared",
-        ),
-        (
-            {
-                "files": [
-                    {
-                        "path": "data/sequences.fasta.gz",
-                        "urls": ["https://user:password@example.org/file"],
-                    }
-                ]
-            },
-            "embedded credentials",
-        ),
-        (
-            {
-                "files": [
-                    {
-                        "path": "data/sequences.fasta.gz",
-                        "urls": ["file:///tmp/file"],
-                    }
-                ]
-            },
-            "absolute HTTP",
-        ),
-        (
-            {"files": [{"path": "../outside", "urls": ["https://example.org/file"]}]},
-            "must not contain '.' or '..'",
-        ),
+        "",
+        "../file",
+        "data/../file",
+        "/absolute/file",
+        r"data\file",
+        "data/\x00file",
+        "data/\ud800file",
+        "data//file",
+        "C:/file",
     ],
 )
-def test_rejects_invalid_source_acquisition(
-    acquisition: object,
-    message: str,
-) -> None:
-    definition = source_definition()
-    definition["acquisition"] = acquisition
+def test_invalid_download_path(path: str) -> None:
+    definition = declaration()
+    definition["downloads"][0]["path"] = path
 
-    with pytest.raises(DefinitionValidationError, match=message):
+    with pytest.raises(
+        DefinitionValidationError, match=r"^\$:|^\$\.downloads\[0\]\.path:"
+    ):
         validate_definition(definition)
 
 
-def test_validates_index_definition_with_unresolved_input_name() -> None:
-    definition = index_definition()
-    definition["inputs"][0]["artifact"] = "definition-that-is-not-resolved"
+@pytest.mark.parametrize("checksum", [None, 1, "a" * 63, "A" * 64, "g" * 64])
+def test_invalid_checksum(checksum: object) -> None:
+    definition = declaration()
+    definition["downloads"][0]["sha256"] = checksum
 
-    validate_definition(definition)
+    with pytest.raises(DefinitionValidationError) as error:
+        validate_definition(definition)
+
+    assert str(error.value).startswith("$.downloads[0].sha256:")
 
 
 @pytest.mark.parametrize(
-    ("mutate", "message"),
+    "url",
     [
-        (
-            lambda definition: definition.update({"unknown": "value"}),
-            "unknown field",
-        ),
-        (
-            lambda definition: definition.update({"schema_version": True}),
-            r"\$\.schema_version",
-        ),
-        (
-            lambda definition: definition.update({"kind": "other"}),
-            r"\$\.kind",
-        ),
-        (
-            lambda definition: definition["inputs"][0].update({"artifact": ""}),
-            "nonempty string",
-        ),
-        (
-            lambda definition: definition["inputs"][0].update({"id": "unexpected"}),
-            "unknown field",
-        ),
-        (
-            lambda definition: definition.update({"acquisition": {"files": []}}),
-            "unknown field",
-        ),
-        (
-            lambda definition: definition["builder"].update({"unknown": "value"}),
-            "unknown field",
-        ),
-        (
-            lambda definition: definition.update({"constraints": []}),
-            r"\$\.constraints",
-        ),
+        "ftp://example.org/file",
+        "https:///file",
+        "https://example.org:invalid/file",
+        "https://user:password@example.org/file",
+        "https://example.org/file\n",
+        "https://example.org/\x00file",
     ],
 )
-def test_rejects_invalid_or_unknown_index_definition_fields(
-    mutate,
-    message: str,
-) -> None:
-    definition = index_definition()
-    mutate(definition)
+def test_invalid_url_is_redacted(url: str) -> None:
+    definition = declaration()
+    definition["downloads"][0]["url"] = url
 
-    with pytest.raises(DefinitionValidationError, match=message):
+    with pytest.raises(DefinitionValidationError) as error:
         validate_definition(definition)
 
+    message = str(error.value)
+    assert message.startswith("$.downloads[0].url:")
+    assert url not in message
+    assert "user" not in message
+    assert "password" not in message
 
-def test_rejects_duplicate_index_input_names() -> None:
-    definition = index_definition()
-    definition["inputs"].append(
-        {"name": definition["inputs"][0]["name"], "artifact": "another-source"}
+
+def test_duplicate_paths() -> None:
+    definition = declaration()
+    definition["downloads"].append(deepcopy(definition["downloads"][0]))
+
+    with pytest.raises(DefinitionValidationError) as error:
+        validate_definition(definition)
+
+    assert str(error.value) == (
+        "$.downloads[1].path: duplicates a previous download path"
     )
 
-    with pytest.raises(DefinitionValidationError, match="duplicates"):
+
+@pytest.mark.parametrize(
+    ("paths", "descendant_index"),
+    [(["data", "data/file"], 1), (["data/file", "data"], 0)],
+)
+def test_file_ancestor_conflict(paths: list[str], descendant_index: int) -> None:
+    definition = declaration()
+    entry = definition["downloads"][0]
+    definition["downloads"] = [{**entry, "path": path} for path in paths]
+
+    with pytest.raises(DefinitionValidationError) as error:
+        validate_definition(definition)
+
+    assert str(error.value) == (
+        f"$.downloads[{descendant_index}].path: has a declared download file ancestor"
+    )
+
+
+def test_neighboring_names_are_not_ancestors() -> None:
+    definition = declaration()
+    entry = definition["downloads"][0]
+    definition["downloads"] = [
+        {**entry, "path": "data"},
+        {**entry, "path": "database/file"},
+    ]
+
+    assert validate_definition(definition) is None
+
+
+@pytest.mark.parametrize("kind", ["source", "index"])
+def test_legacy_definitions_are_rejected(kind: str) -> None:
+    definition: dict[str, object] = {
+        "schema_version": 1,
+        "kind": kind,
+        "name": "example",
+        "release": "1",
+    }
+
+    with pytest.raises(DefinitionValidationError, match=re.escape("$.kind")):
         validate_definition(definition)
 
 
@@ -192,63 +239,8 @@ def test_rejects_duplicate_index_input_names() -> None:
     ids=["float", "non-string-key", "invalid-unicode", "cyclic-container"],
 )
 def test_rejects_canonical_domain_errors(mutate) -> None:
-    definition = source_definition()
+    definition = declaration()
     mutate(definition)
 
-    with pytest.raises(DefinitionValidationError, match=r"\$:"):
+    with pytest.raises(DefinitionValidationError, match=r"^\$:"):
         validate_definition(definition)
-
-
-@pytest.mark.parametrize(
-    ("definition", "message"),
-    [
-        ({"schema_version": 1, "kind": "source"}, "missing required field"),
-        (
-            {
-                "schema_version": 1,
-                "kind": "index",
-                "name": "index",
-                "release": "1",
-                "inputs": [],
-                "builder": {"name": "tool", "version": "1", "parameters": {}},
-                "outputs": {
-                    "tool_path": {"path": "index", "type": "prefix"},
-                    "required": [{"path": "index.data", "type": "file"}],
-                },
-            },
-            "nonempty list",
-        ),
-    ],
-)
-def test_rejects_missing_or_invalid_definition_fields(
-    definition: dict[str, Any],
-    message: str,
-) -> None:
-    with pytest.raises(DefinitionValidationError, match=message):
-        validate_definition(definition)
-
-
-def test_validation_does_not_mutate_definition() -> None:
-    definition = source_definition()
-    definition["acquisition"] = {
-        "files": [
-            {
-                "path": "data/sequences.fasta.gz",
-                "urls": ["https://example.org/sequences.fasta.gz"],
-            }
-        ]
-    }
-    original = deepcopy(definition)
-
-    validate_definition(definition)
-
-    assert definition == original
-
-
-def test_index_validation_does_not_mutate_definition() -> None:
-    definition = index_definition()
-    original = deepcopy(definition)
-
-    validate_definition(definition)
-
-    assert definition == original

@@ -1,9 +1,8 @@
 """Read-only full verification of managed artifacts.
 
 Verification establishes integrity relative to the recorded manifest, not
-publisher authenticity. It does not check runtime platform compatibility or
-prove that a builder was executed. Artifacts must remain unchanged during
-verification; this operation is not a race-free snapshot.
+publisher authenticity. Artifacts must remain unchanged during verification;
+this operation is not a race-free snapshot.
 """
 
 import stat
@@ -11,46 +10,47 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, cast
 
+from dbmgr.filesystem import _require_directory
 from dbmgr.loading import _parse_document
 from dbmgr.manifest import ManifestValidationError, validate_manifest
-from dbmgr.storage import StorageValidationError, artifact_directory
+from dbmgr.storage import artifact_directory
 from dbmgr.verification import (
+    DirectoryInventoryResult,
     FileInventoryEntry,
     VerificationError,
-    _verify_output_directory,
-    inventory_content_digest,
+    inventory_directory,
 )
 
 
 @dataclass(frozen=True)
 class ManagedVerificationResult:
-    artifact_id: str
+    name: str
+    version: str
     path: Path
-    content_digest: str
+    manifest: dict[str, object]
+    directories: tuple[str, ...]
     inventory: tuple[FileInventoryEntry, ...]
     verification_level: Literal["full"] = "full"
 
 
-def _check_directory_path(path: Path) -> None:
-    current = Path(path.anchor)
-    for component in (None, *path.parts[1:]):
-        if component is not None:
-            current = current / component
-        mode = current.lstat().st_mode
-        if not stat.S_ISDIR(mode):
-            raise VerificationError(f"{current}: expected a nonsymlink directory")
+def inspect_managed_location(
+    root: str | Path,
+    name: str,
+    version: str,
+) -> Path | None:
+    """Return an existing safe artifact directory, or None if it is absent."""
 
-
-def _check_metadata(path: Path, *, required: bool) -> None:
+    artifact_path = artifact_directory(root, name, version)
+    current = Path(artifact_path.anchor)
     try:
-        mode = path.lstat().st_mode
-    except FileNotFoundError as error:
-        if required:
-            raise VerificationError(f"{path}: manifest is missing") from error
-        return
+        _require_directory(current, error_type=VerificationError)
+        for component in artifact_path.parts[1:]:
+            current = current / component
+            _require_directory(current, error_type=VerificationError)
+    except FileNotFoundError:
+        return None
 
-    if not stat.S_ISREG(mode):
-        raise VerificationError(f"{path}: metadata must be a regular nonsymlink file")
+    return artifact_path
 
 
 def _check_inventory(
@@ -88,35 +88,36 @@ def _check_inventory(
 
 def load_managed_manifest(
     root: str | Path,
-    artifact_id: str,
+    name: str,
+    version: str,
 ) -> tuple[Path, dict[str, object]]:
     """Load a managed manifest without inspecting or hashing output data."""
 
-    artifact_directory(root, artifact_id)
-    root_path = Path(root)
-    if ".." in root_path.parts:
-        raise StorageValidationError(f"{root}: traversal components are not allowed")
-
-    root_path = root_path.absolute()
-    artifact_path = artifact_directory(root_path, artifact_id)
-    _check_directory_path(artifact_path)
+    artifact_path = inspect_managed_location(root, name, version)
+    if artifact_path is None:
+        requested = artifact_directory(root, name, version)
+        raise FileNotFoundError(f"{requested}: managed artifact is absent")
 
     manifest_path = artifact_path / "manifest.json"
-    _check_metadata(manifest_path, required=True)
     try:
+        mode = manifest_path.lstat().st_mode
+        if not stat.S_ISREG(mode):
+            raise VerificationError(
+                f"{manifest_path}: manifest must be a regular nonsymlink file"
+            )
         parsed = _parse_document(manifest_path, ManifestValidationError)
         validate_manifest(parsed)
+    except FileNotFoundError as error:
+        raise VerificationError(f"{manifest_path}: manifest is missing") from error
     except ManifestValidationError as error:
         raise VerificationError(f"{manifest_path}: {error}") from error
 
     manifest = cast(dict[str, object], parsed)
-    if manifest["artifact_id"] != artifact_id:
+    declaration = cast(dict[str, object], manifest["declaration"])
+    if declaration["name"] != name or declaration["version"] != version:
         raise VerificationError(
-            f"{manifest_path}: artifact ID does not match requested ID {artifact_id}"
+            f"{manifest_path}: declaration name/version does not match its location"
         )
-
-    for name in ("stage.json", "receipt.json"):
-        _check_metadata(artifact_path / name, required=False)
 
     return artifact_path, manifest
 
@@ -124,44 +125,54 @@ def load_managed_manifest(
 def verify_manifest_outputs(
     artifact_path: Path,
     manifest: dict[str, object],
-) -> tuple[tuple[FileInventoryEntry, ...], str]:
+) -> DirectoryInventoryResult:
     """Verify output data against an already validated manifest."""
 
-    specification = cast(dict[str, object], manifest["specification"])
-    inventory = _verify_output_directory(
-        artifact_path,
-        specification,
-        frozenset({"stage.json", "manifest.json", "receipt.json"}),
-    )
-    expected_inventory = cast(list[dict[str, object]], manifest["inventory"])
-    _check_inventory(artifact_path, inventory, expected_inventory)
-
-    content_digest = inventory_content_digest(inventory)
-    if content_digest != manifest["content_digest"]:
+    try:
+        result = inventory_directory(
+            artifact_path,
+            excluded_root_names=frozenset({"manifest.json"}),
+            reserved_root_names=frozenset({"stage.json", "receipt.json"}),
+        )
+    except FileNotFoundError as error:
         raise VerificationError(
-            f"{artifact_path}: content digest differs from manifest"
+            f"{artifact_path}: published data is incomplete or disappeared"
+        ) from error
+
+    expected_directories = cast(list[str], manifest["directories"])
+    if list(result.directories) != expected_directories:
+        actual = set(result.directories)
+        expected = set(expected_directories)
+        raise VerificationError(
+            f"{artifact_path}: directory inventory differs from manifest; "
+            f"missing: {sorted(expected - actual)}; "
+            f"unexpected: {sorted(actual - expected)}"
         )
 
-    return inventory, content_digest
+    expected_inventory = cast(list[dict[str, object]], manifest["inventory"])
+    _check_inventory(artifact_path, result.inventory, expected_inventory)
+    return result
 
 
 def verify_managed_artifact(
     root: str | Path,
-    artifact_id: str,
+    name: str,
+    version: str,
 ) -> ManagedVerificationResult:
     """Fully verify a managed artifact without modifying files or using the network.
 
     Integrity is checked against the recorded manifest, not against an
-    authenticated publisher. Runtime compatibility and builder execution are
-    not established. The caller must prevent concurrent modifications.
+    authenticated publisher. The caller must prevent concurrent modifications.
     """
 
-    artifact_path, manifest = load_managed_manifest(root, artifact_id)
-    inventory, content_digest = verify_manifest_outputs(artifact_path, manifest)
+    artifact_path, manifest = load_managed_manifest(root, name, version)
+    result = verify_manifest_outputs(artifact_path, manifest)
 
     return ManagedVerificationResult(
-        artifact_id=artifact_id,
+        name=name,
+        version=version,
         path=artifact_path,
-        content_digest=content_digest,
-        inventory=inventory,
+        manifest=manifest,
+        directories=result.directories,
+        inventory=result.inventory,
     )

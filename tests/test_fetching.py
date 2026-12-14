@@ -1,73 +1,55 @@
 import hashlib
+import io
 import json
 import os
-import shutil
 import socket
 import threading
-from collections.abc import Iterator
+import traceback
+from collections.abc import Callable, Iterator
+from copy import deepcopy
 from dataclasses import dataclass, field
+from http.client import HTTPMessage
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import TracebackType
 from typing import IO, NoReturn, cast
+from urllib.request import Request
 
 import pytest
 
 import dbmgr.fetching as fetching
-from dbmgr.fetching import FetchError, fetch_record, fetch_stage
-from dbmgr.identity import artifact_id
+from dbmgr.definition import DefinitionValidationError
+from dbmgr.fetching import FetchError, fetch, fetch_record
 from dbmgr.publication import publish_stage
-from dbmgr.storage import StorageValidationError, artifact_directory, create_stage
-from dbmgr.verification import VerificationError, verify_stage
+from dbmgr.storage import (
+    StageResult,
+    StorageValidationError,
+    artifact_directory,
+    create_stage,
+)
+from dbmgr.verification import VerificationError
 
 
 def _sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def _source_specification(files: dict[str, bytes]) -> dict[str, object]:
+def _definition(
+    files: dict[str, bytes],
+    urls: dict[str, str],
+) -> dict[str, object]:
     return {
-        "schema_version": 1,
-        "kind": "source",
         "name": "test-source",
-        "release": "1",
-        "files": [
-            {
-                "path": path,
-                "sha256": _sha256(data),
-                "checksum_origin": "upstream",
-            }
+        "version": "1",
+        "downloads": [
+            {"path": path, "url": urls[path], "sha256": _sha256(data)}
             for path, data in files.items()
         ],
-        "outputs": {
-            "tool_path": {"path": "data", "type": "directory"},
-            "required": [{"path": path, "type": "file"} for path in files],
-        },
     }
 
 
-def _create_source_stage(
-    root: Path,
-    files: dict[str, bytes],
-    urls: dict[str, list[str]] | None = None,
-) -> Path:
-    specification = _source_specification(files)
-    source_id = artifact_id(specification)
-    entry: dict[str, object] = {"specification": specification}
-    if urls is not None:
-        entry["acquisition"] = {
-            "files": [{"path": path, "urls": mirrors} for path, mirrors in urls.items()]
-        }
-    lockfile: dict[str, object] = {
-        "schema_version": 1,
-        "artifacts": {source_id: entry},
-        "requirements": {"source": {"acceptable": [source_id]}},
-    }
-    return create_stage(lockfile, source_id, root).path
-
-
-def _write_existing(stage: Path, relative: str, data: bytes) -> None:
-    destination = stage / relative
+def _write_file(root: Path, relative: str, data: bytes) -> None:
+    destination = root / relative
     destination.parent.mkdir(parents=True, exist_ok=True)
     destination.write_bytes(data)
 
@@ -79,25 +61,17 @@ def _read_metadata(stage: Path) -> dict[str, object]:
     )
 
 
-def _write_metadata(stage: Path, metadata: dict[str, object]) -> None:
-    (stage / "stage.json").write_text(
-        json.dumps(metadata, sort_keys=True, ensure_ascii=False, allow_nan=False)
-        + "\n",
-        encoding="utf-8",
-    )
-
-
 def _assert_no_temporary_files(stage: Path) -> None:
     assert list(stage.rglob(".dbmgr-fetch-*")) == []
 
 
-def _snapshot(stage: Path) -> tuple[dict[str, bytes], set[str]]:
+def _snapshot(root: Path) -> tuple[dict[str, bytes], set[str]]:
     files: dict[str, bytes] = {}
     directories: set[str] = set()
 
     def visit(directory: Path) -> None:
         for child in directory.iterdir():
-            relative = child.relative_to(stage).as_posix()
+            relative = child.relative_to(root).as_posix()
             if child.is_symlink():
                 continue
             if child.is_dir():
@@ -106,7 +80,7 @@ def _snapshot(stage: Path) -> tuple[dict[str, bytes], set[str]]:
             elif child.is_file():
                 files[relative] = child.read_bytes()
 
-    visit(stage)
+    visit(root)
     return files, directories
 
 
@@ -118,11 +92,57 @@ def _forbid_network(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(socket, "create_connection", forbidden)
 
 
+def _forbid_stage_creation(monkeypatch: pytest.MonkeyPatch) -> None:
+    def forbidden(*args: object, **kwargs: object) -> NoReturn:
+        raise AssertionError("stage creation is forbidden")
+
+    monkeypatch.setattr(fetching, "create_stage", forbidden)
+
+
+def _capture_stages(
+    monkeypatch: pytest.MonkeyPatch,
+    stages: list[Path],
+    mutate: Callable[[Path], None] | None = None,
+) -> None:
+    def capture(definition: object, root: str | Path) -> StageResult:
+        result = create_stage(definition, root)
+        stages.append(result.path)
+        if mutate is not None:
+            mutate(result.path)
+        return result
+
+    monkeypatch.setattr(fetching, "create_stage", capture)
+
+
+def _assert_retained_stage(error: BaseException, stage: Path) -> None:
+    assert stage.is_absolute()
+    assert stage.is_dir()
+    assert any(
+        f"retained stage: {stage}" in note for note in getattr(error, "__notes__", [])
+    )
+
+
 def _symlink(link: Path, target: Path, *, directory: bool = False) -> None:
     try:
         link.symlink_to(target, target_is_directory=directory)
     except (NotImplementedError, OSError) as error:
         pytest.skip(f"symlink creation is unavailable: {error}")
+
+
+def _install(
+    definition: dict[str, object],
+    root: Path,
+    *,
+    empty_directory: bool = False,
+) -> Path:
+    stage = create_stage(definition, root).path
+    _write_file(stage / "outputs", "result.txt", b"published data")
+    directories: tuple[str, ...] = ()
+    if empty_directory:
+        (stage / "outputs" / "tree" / "empty").mkdir(parents=True)
+        directories = ("tree",)
+    result = publish_stage(stage, files=("result.txt",), directories=directories)
+    return result.path
 
 
 @dataclass(frozen=True)
@@ -189,265 +209,388 @@ def test_download_and_record(tmp_path: Path, http_server: ServerState) -> None:
     http_server.responses.update(
         {
             "/first": Response(body=files["data/first"]),
-            "/second": Response(body=b"second bytes"),
+            "/second": Response(body=files["data/second"]),
         }
     )
-    stage = _create_source_stage(
-        tmp_path.resolve() / "root",
+    definition = _definition(
         files,
         {
-            "data/second": [http_server.url("/second")],
-            "data/first": [http_server.url("/first")],
+            "data/second": http_server.url("/second"),
+            "data/first": http_server.url("/first"),
         },
     )
-    metadata_bytes = (stage / "stage.json").read_bytes()
-    source_id = cast(str, _read_metadata(stage)["artifact_id"])
+    original = deepcopy(definition)
+    root = tmp_path / "root"
 
-    result = fetch_stage(stage)
+    result = fetch(definition, root)
 
+    assert result.status == "staged"
+    assert result.name == "test-source"
+    assert result.version == "1"
+    assert result.stage is not None
+    stage = result.stage
+    assert stage.is_absolute()
+    assert stage.parent == root / ".staging"
+    assert result.location is None
     assert http_server.requests == ["/first", "/second"]
-    assert result.path == stage.absolute()
-    assert result.artifact_id == source_id
-    expected_files: list[dict[str, object]] = []
-    for entry, (relative, data) in zip(result.files, files.items(), strict=True):
-        assert (stage / relative).read_bytes() == data
-        assert entry.path == relative
-        assert entry.size == len(data)
-        assert entry.sha256 == _sha256(data)
-        assert entry.status == "downloaded"
-        expected_files.append(
-            {
-                "path": relative,
-                "size": len(data),
-                "sha256": _sha256(data),
-                "status": "downloaded",
-            }
-        )
+    for relative, data in files.items():
+        assert (stage / "inputs" / relative).read_bytes() == data
+    assert list((stage / "outputs").iterdir()) == []
+    assert list((stage / "scratch").iterdir()) == []
+    assert _read_metadata(stage) == {
+        "schema_version": 2,
+        "declaration": original,
+        "install_root": str(root),
+    }
+    assert definition == original
     assert fetch_record(result) == {
         "schema_version": 1,
-        "artifact_id": source_id,
-        "path": str(stage.absolute()),
-        "files": expected_files,
+        "status": "staged",
+        "name": "test-source",
+        "version": "1",
+        "stage": str(stage),
+        "location": None,
     }
-    assert (stage / "stage.json").read_bytes() == metadata_bytes
     assert not (stage / "manifest.json").exists()
     assert not (stage / "receipt.json").exists()
     _assert_no_temporary_files(stage)
 
 
-def test_existing_files_need_no_acquisition_or_opener(
+def test_matching_installed_declaration_is_reused(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    files = {"data/first": b"first", "data/second": b"second"}
-    stage = _create_source_stage(tmp_path.resolve() / "root", files)
-    for relative, data in files.items():
-        _write_existing(stage, relative, data)
+    definition = _definition(
+        {"data/source": b"source"}, {"data/source": "https://example.org/source"}
+    )
+    root = tmp_path / "root"
+    installed = _install(definition, root)
+    before = _snapshot(root)
     _forbid_network(monkeypatch)
+    _forbid_stage_creation(monkeypatch)
 
-    result = fetch_stage(stage)
+    result = fetch(definition, root)
 
-    assert [entry.status for entry in result.files] == ["existing", "existing"]
-    assert [entry.sha256 for entry in result.files] == [
-        _sha256(data) for data in files.values()
-    ]
-    _assert_no_temporary_files(stage)
-
-
-def test_partial_acquisition_metadata(tmp_path: Path, http_server: ServerState) -> None:
-    files = {"data/existing": b"existing", "data/download": b"download"}
-    http_server.responses["/download"] = Response(body=b"download")
-    stage = _create_source_stage(
-        tmp_path.resolve() / "root",
-        files,
-        {"data/download": [http_server.url("/download")]},
-    )
-    _write_existing(stage, "data/existing", b"existing")
-
-    result = fetch_stage(stage)
-
-    assert [entry.status for entry in result.files] == ["existing", "downloaded"]
-    assert (stage / "data/download").read_bytes() == b"download"
-    assert http_server.requests == ["/download"]
+    assert result.status == "already_exists"
+    assert result.name == "test-source"
+    assert result.version == "1"
+    assert result.stage is None
+    assert result.location == installed
+    assert fetch_record(result) == {
+        "schema_version": 1,
+        "status": "already_exists",
+        "name": "test-source",
+        "version": "1",
+        "stage": None,
+        "location": str(installed),
+    }
+    assert _snapshot(root) == before
 
 
-def test_download_verify_and_publish(tmp_path: Path, http_server: ServerState) -> None:
-    root = tmp_path.resolve() / "root"
-    data = b"verified source"
-    http_server.responses["/source"] = Response(body=data)
-    stage = _create_source_stage(
-        root, {"data/source": data}, {"data/source": [http_server.url("/source")]}
-    )
-    source_id = cast(str, _read_metadata(stage)["artifact_id"])
-
-    fetch_stage(stage)
-    verified = verify_stage(stage)
-
-    assert [(entry.path, entry.size, entry.sha256) for entry in verified.inventory] == [
-        ("data/source", len(data), _sha256(data))
-    ]
-    publish_stage(stage)
-    assert (artifact_directory(root, source_id) / "data/source").read_bytes() == data
-
-
-def test_existing_mismatch_is_preserved_without_request(
-    tmp_path: Path, http_server: ServerState
-) -> None:
-    stage = _create_source_stage(
-        tmp_path.resolve() / "root",
-        {"data/source": b"expected"},
-        {"data/source": [http_server.url("/source")]},
-    )
-    _write_existing(stage, "data/source", b"wrong")
-
-    with pytest.raises(VerificationError, match="data/source.*checksum mismatch"):
-        fetch_stage(stage)
-
-    assert (stage / "data/source").read_bytes() == b"wrong"
-    assert http_server.requests == []
-
-
-def test_offline_existing_files(
+def test_reuse_ignores_mapping_key_order(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    stage = _create_source_stage(tmp_path.resolve() / "root", {"data/source": b"ok"})
-    _write_existing(stage, "data/source", b"ok")
-    _forbid_network(monkeypatch)
-
-    result = fetch_stage(stage, offline=True)
-
-    assert [entry.status for entry in result.files] == ["existing"]
-
-
-def test_offline_missing_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    stage = _create_source_stage(tmp_path.resolve() / "root", {"data/source": b"ok"})
-    _forbid_network(monkeypatch)
-
-    with pytest.raises(FileNotFoundError, match="data/source.*offline"):
-        fetch_stage(stage, offline=True)
-
-    assert not (stage / "data").exists()
-
-
-def test_missing_acquisition(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    stage = _create_source_stage(tmp_path.resolve() / "root", {"data/source": b"ok"})
-    _forbid_network(monkeypatch)
-
-    with pytest.raises(StorageValidationError, match="data/source.*acquisition"):
-        fetch_stage(stage)
-
-    assert not (stage / "data").exists()
-
-
-@pytest.mark.parametrize(
-    "first",
-    [
-        Response(status=503),
-        Response(body=b"wrong"),
-        Response(body=b"short", content_length=100),
-    ],
-    ids=["http-error", "checksum-mismatch", "truncated"],
-)
-def test_ordered_mirror_fallback(
-    tmp_path: Path, http_server: ServerState, first: Response
-) -> None:
-    http_server.responses.update(
+    definition = _definition(
+        {"first": b"first", "second": b"second"},
         {
-            "/first": first,
-            "/second": Response(body=b"correct"),
-            "/third": Response(body=b"correct"),
-        }
-    )
-    stage = _create_source_stage(
-        tmp_path.resolve() / "root",
-        {"data/source": b"correct"},
-        {
-            "data/source": [
-                http_server.url("/first"),
-                http_server.url("/second"),
-                http_server.url("/third"),
-            ]
+            "first": "https://example.org/first",
+            "second": "https://example.org/second",
         },
     )
+    root = tmp_path / "root"
+    installed = _install(definition, root)
+    downloads = cast(list[dict[str, object]], definition["downloads"])
+    reordered = {
+        "downloads": [
+            {"sha256": entry["sha256"], "url": entry["url"], "path": entry["path"]}
+            for entry in downloads
+        ],
+        "version": definition["version"],
+        "name": definition["name"],
+    }
+    before = _snapshot(root)
+    _forbid_network(monkeypatch)
+    _forbid_stage_creation(monkeypatch)
 
-    result = fetch_stage(stage)
+    result = fetch(reordered, root)
 
-    assert result.files[0].status == "downloaded"
-    assert (stage / "data/source").read_bytes() == b"correct"
-    assert http_server.requests == ["/first", "/second"]
-    _assert_no_temporary_files(stage)
+    assert result.status == "already_exists"
+    assert result.stage is None
+    assert result.location == installed
+    assert _snapshot(root) == before
+
+
+@pytest.mark.parametrize("change", ["url", "checksum", "order"])
+def test_different_installed_declaration_is_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    definition = _definition(
+        {"first": b"first", "second": b"second"},
+        {
+            "first": "https://example.org/first",
+            "second": "https://example.org/second",
+        },
+    )
+    root = tmp_path / "root"
+    _install(definition, root)
+    requested = deepcopy(definition)
+    downloads = cast(list[dict[str, object]], requested["downloads"])
+    if change == "url":
+        downloads[0]["url"] = "https://example.org/different"
+    elif change == "checksum":
+        downloads[0]["sha256"] = "0" * 64
+    else:
+        downloads.reverse()
+    before = _snapshot(root)
+    _forbid_network(monkeypatch)
+    _forbid_stage_creation(monkeypatch)
+
+    with pytest.raises(StorageValidationError, match="declaration differs"):
+        fetch(requested, root)
+
+    assert _snapshot(root) == before
 
 
 @pytest.mark.parametrize(
-    ("responses", "error_type"),
+    "corruption",
     [
-        ([Response(status=503), Response(status=404)], FetchError),
-        ([Response(body=b"wrong"), Response(body=b"also wrong")], VerificationError),
-        ([Response(body=b"wrong"), Response(status=503)], VerificationError),
+        "missing-manifest",
+        "invalid-json",
+        "duplicate-keys",
+        "old-schema",
+        "missing-file",
+        "changed-file",
+        "unexpected-file",
+        "unexpected-directory",
+        "missing-empty-directory",
+        "wrong-name",
+        "wrong-version",
+        "stage-metadata",
+        "receipt",
+        "manifest-symlink",
+        "file-symlink",
+        "fifo",
     ],
-    ids=["http-failures", "checksum-failures", "mixed-failures"],
 )
-def test_all_mirrors_fail_safely(
-    tmp_path: Path,
-    http_server: ServerState,
-    responses: list[Response],
-    error_type: type[Exception],
+def test_corrupt_installation_is_not_reused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, corruption: str
 ) -> None:
-    paths = ["/first?token=SECRET", "/second?token=SECRET"]
-    for path, response in zip(paths, responses, strict=True):
-        http_server.responses[path] = Response(
-            status=response.status,
-            body=response.body + b"SECRET",
-            reason="SECRET",
-        )
-    urls = [http_server.url(path) for path in paths]
-    stage = _create_source_stage(
-        tmp_path.resolve() / "root", {"data/source": b"correct"}, {"data/source": urls}
+    definition = _definition(
+        {"input": b"input"}, {"input": "https://example.org/input"}
+    )
+    root = tmp_path / "root"
+    installed = _install(definition, root, empty_directory=True)
+    manifest = installed / "manifest.json"
+    published = installed / "result.txt"
+    if corruption == "missing-manifest":
+        manifest.unlink()
+    elif corruption == "invalid-json":
+        manifest.write_text("{", encoding="utf-8")
+    elif corruption == "duplicate-keys":
+        manifest.write_text('{"schema_version":2,"schema_version":2}', encoding="utf-8")
+    elif corruption in ("old-schema", "wrong-name", "wrong-version"):
+        data = json.loads(manifest.read_text(encoding="utf-8"))
+        if corruption == "old-schema":
+            data["schema_version"] = 1
+        elif corruption == "wrong-name":
+            data["declaration"]["name"] = "different"
+        else:
+            data["declaration"]["version"] = "different"
+        manifest.write_text(json.dumps(data), encoding="utf-8")
+    elif corruption == "missing-file":
+        published.unlink()
+    elif corruption == "changed-file":
+        published.write_bytes(b"x" * len(b"published data"))
+    elif corruption == "unexpected-file":
+        (installed / "unexpected").write_bytes(b"unexpected")
+    elif corruption == "unexpected-directory":
+        (installed / "unexpected").mkdir()
+    elif corruption == "missing-empty-directory":
+        (installed / "tree" / "empty").rmdir()
+    elif corruption == "stage-metadata":
+        (installed / "stage.json").write_text("{}", encoding="utf-8")
+    elif corruption == "receipt":
+        (installed / "receipt.json").write_text("{}", encoding="utf-8")
+    elif corruption == "manifest-symlink":
+        target = tmp_path / "manifest-target"
+        target.write_bytes(manifest.read_bytes())
+        manifest.unlink()
+        _symlink(manifest, target)
+    elif corruption == "file-symlink":
+        target = tmp_path / "file-target"
+        target.write_bytes(published.read_bytes())
+        published.unlink()
+        _symlink(published, target)
+    elif corruption == "fifo":
+        mkfifo = getattr(os, "mkfifo", None)
+        if mkfifo is None:
+            pytest.skip("FIFO creation is unavailable")
+        try:
+            mkfifo(installed / "fifo")
+        except (NotImplementedError, OSError) as error:
+            pytest.skip(f"FIFO creation is unavailable: {error}")
+
+    before = _snapshot(root)
+    _forbid_network(monkeypatch)
+    _forbid_stage_creation(monkeypatch)
+
+    with pytest.raises(VerificationError):
+        fetch(definition, root)
+
+    assert _snapshot(root) == before
+
+
+def test_corruption_takes_precedence_over_declaration_difference(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    definition = _definition(
+        {"input": b"input"}, {"input": "https://example.org/input"}
+    )
+    root = tmp_path / "root"
+    installed = _install(definition, root)
+    (installed / "result.txt").unlink()
+    requested = deepcopy(definition)
+    downloads = cast(list[dict[str, object]], requested["downloads"])
+    downloads[0]["url"] = "https://example.org/different"
+    before = _snapshot(root)
+    _forbid_network(monkeypatch)
+    _forbid_stage_creation(monkeypatch)
+
+    with pytest.raises(VerificationError):
+        fetch(requested, root)
+
+    assert _snapshot(root) == before
+
+
+def test_download_transform_and_publish(
+    tmp_path: Path, http_server: ServerState
+) -> None:
+    root = tmp_path / "root"
+    data = b"source data"
+    http_server.responses["/source"] = Response(body=data)
+    definition = _definition(
+        {"data/source": data}, {"data/source": http_server.url("/source")}
     )
 
+    result = fetch(definition, root)
+
+    assert result.stage is not None
+    stage = result.stage
+    transformed = (stage / "inputs" / "data/source").read_bytes().upper()
+    _write_file(stage / "outputs", "result.txt", transformed)
+    _write_file(stage / "scratch", "temporary.txt", b"temporary")
+    publication = publish_stage(stage, files=("result.txt",))
+    installed = artifact_directory(root, "test-source", "1")
+
+    assert publication.path == installed
+    assert (installed / "result.txt").read_bytes() == transformed
+    assert not (installed / "inputs").exists()
+    assert not (installed / "data").exists()
+    assert not (installed / "scratch").exists()
+    assert not (installed / "stage.json").exists()
+    assert not (installed / "receipt.json").exists()
+    assert not stage.exists()
+
+
+def test_fetch_creates_unique_stages(tmp_path: Path, http_server: ServerState) -> None:
+    http_server.responses["/source"] = Response(body=b"source")
+    definition = _definition(
+        {"source": b"source"}, {"source": http_server.url("/source")}
+    )
+    root = tmp_path / "root"
+
+    first = fetch(definition, root)
+    second = fetch(definition, root)
+
+    assert first.stage is not None
+    assert second.stage is not None
+    assert first.stage != second.stage
+    assert (first.stage / "inputs" / "source").read_bytes() == b"source"
+    assert (second.stage / "inputs" / "source").read_bytes() == b"source"
+    assert http_server.requests == ["/source", "/source"]
+
+
+@pytest.mark.parametrize(
+    ("response", "error_type"),
+    [
+        (Response(status=503, body=b"SECRET", reason="SECRET"), FetchError),
+        (Response(status=404, body=b"SECRET", reason="SECRET"), FetchError),
+        (Response(body=b"wrong SECRET"), VerificationError),
+        (Response(body=b"short SECRET", content_length=100), FetchError),
+    ],
+    ids=["http-503", "http-404", "checksum", "truncated"],
+)
+def test_single_download_failures_are_retained_and_redacted(
+    tmp_path: Path,
+    http_server: ServerState,
+    monkeypatch: pytest.MonkeyPatch,
+    response: Response,
+    error_type: type[Exception],
+) -> None:
+    request_path = "/source?token=SECRET"
+    http_server.responses[request_path] = response
+    url = http_server.url(request_path)
+    definition = _definition({"data/source": b"expected"}, {"data/source": url})
+    stages: list[Path] = []
+    _capture_stages(monkeypatch, stages)
+
     with pytest.raises(error_type) as error:
-        fetch_stage(stage)
+        fetch(definition, tmp_path / "root")
 
-    message = str(error.value)
-    assert "data/source" in message
-    assert message.index("mirror 1") < message.index("mirror 2")
-    assert "SECRET" not in message
-    assert all(url not in message for url in urls)
-    assert http_server.requests == paths
-    assert not (stage / "data/source").exists()
+    assert len(stages) == 1
+    stage = stages[0]
+    _assert_retained_stage(error.value, stage)
+    assert not (stage / "inputs" / "data/source").exists()
     _assert_no_temporary_files(stage)
+    assert http_server.requests == [request_path]
+    diagnostics = [str(error.value), *getattr(error.value, "__notes__", [])]
+    assert all("SECRET" not in item and url not in item for item in diagnostics)
+    if error_type is FetchError:
+        formatted = "".join(traceback.format_exception(error.value))
+        assert "SECRET" not in formatted
+        assert url not in formatted
 
 
-def test_multi_file_failure_and_retry(tmp_path: Path, http_server: ServerState) -> None:
+def test_multiple_download_failure_and_fresh_retry(
+    tmp_path: Path, http_server: ServerState, monkeypatch: pytest.MonkeyPatch
+) -> None:
     http_server.responses.update(
         {
             "/first": Response(body=b"first"),
             "/second": Response(status=503),
-            "/backup": Response(status=404),
         }
     )
-    stage = _create_source_stage(
-        tmp_path.resolve() / "root",
+    definition = _definition(
         {"data/first": b"first", "data/second": b"second"},
         {
-            "data/first": [http_server.url("/first")],
-            "data/second": [http_server.url("/second"), http_server.url("/backup")],
+            "data/first": http_server.url("/first"),
+            "data/second": http_server.url("/second"),
         },
     )
+    root = tmp_path / "root"
+    stages: list[Path] = []
+    _capture_stages(monkeypatch, stages)
 
-    with pytest.raises(FetchError):
-        fetch_stage(stage)
+    with pytest.raises(FetchError) as error:
+        fetch(definition, root)
 
-    assert (stage / "data/first").read_bytes() == b"first"
-    assert not (stage / "data/second").exists()
-    _assert_no_temporary_files(stage)
+    assert len(stages) == 1
+    failed_stage = stages[0]
+    _assert_retained_stage(error.value, failed_stage)
+    assert (failed_stage / "inputs" / "data/first").read_bytes() == b"first"
+    assert not (failed_stage / "inputs" / "data/second").exists()
+    _assert_no_temporary_files(failed_stage)
+    before = _snapshot(failed_stage)
     http_server.responses["/second"] = Response(body=b"second")
 
-    result = fetch_stage(stage)
+    result = fetch(definition, root)
 
-    assert [entry.status for entry in result.files] == ["existing", "downloaded"]
-    assert (stage / "data/second").read_bytes() == b"second"
-    assert http_server.requests == ["/first", "/second", "/backup", "/second"]
-    _assert_no_temporary_files(stage)
+    assert result.stage is not None
+    assert result.stage != failed_stage
+    assert (result.stage / "inputs" / "data/first").read_bytes() == b"first"
+    assert (result.stage / "inputs" / "data/second").read_bytes() == b"second"
+    assert http_server.requests == ["/first", "/second", "/first", "/second"]
+    assert _snapshot(failed_stage) == before
+    _assert_no_temporary_files(result.stage)
 
 
 def test_relative_redirect(tmp_path: Path, http_server: ServerState) -> None:
@@ -457,22 +600,24 @@ def test_relative_redirect(tmp_path: Path, http_server: ServerState) -> None:
             "/target": Response(body=b"ok"),
         }
     )
-    stage = _create_source_stage(
-        tmp_path.resolve() / "root",
-        {"data/source": b"ok"},
-        {"data/source": [http_server.url("/redirect")]},
+    definition = _definition(
+        {"data/source": b"ok"}, {"data/source": http_server.url("/redirect")}
     )
 
-    fetch_stage(stage)
+    result = fetch(definition, tmp_path / "root")
 
-    assert (stage / "data/source").read_bytes() == b"ok"
+    assert result.stage is not None
+    assert (result.stage / "inputs" / "data/source").read_bytes() == b"ok"
     assert http_server.requests == ["/redirect", "/target"]
-    _assert_no_temporary_files(stage)
+    _assert_no_temporary_files(result.stage)
 
 
 @pytest.mark.parametrize("target_kind", ["credentials", "file", "loop"])
 def test_failed_redirects_are_safe(
-    tmp_path: Path, http_server: ServerState, target_kind: str
+    tmp_path: Path,
+    http_server: ServerState,
+    monkeypatch: pytest.MonkeyPatch,
+    target_kind: str,
 ) -> None:
     if target_kind == "credentials":
         target = (
@@ -484,261 +629,64 @@ def test_failed_redirects_are_safe(
         target = "/redirect"
     http_server.responses["/redirect"] = Response(status=302, location=target)
     url = http_server.url("/redirect")
-    stage = _create_source_stage(
-        tmp_path.resolve() / "root", {"data/source": b"ok"}, {"data/source": [url]}
-    )
+    definition = _definition({"data/source": b"ok"}, {"data/source": url})
+    stages: list[Path] = []
+    _capture_stages(monkeypatch, stages)
 
     with pytest.raises(FetchError) as error:
-        fetch_stage(stage)
+        fetch(definition, tmp_path / "root")
 
-    assert "SECRET" not in str(error.value)
-    assert url not in str(error.value)
-    assert target not in str(error.value)
+    assert len(stages) == 1
+    stage = stages[0]
+    _assert_retained_stage(error.value, stage)
+    formatted = "".join(traceback.format_exception(error.value))
+    assert "SECRET" not in formatted
+    assert url not in formatted
+    assert target not in formatted
     assert "/target" not in http_server.requests
     if target_kind != "loop":
         assert http_server.requests == ["/redirect"]
-    assert not (stage / "data/source").exists()
+    assert not (stage / "inputs" / "data/source").exists()
     _assert_no_temporary_files(stage)
 
 
-@pytest.mark.parametrize(
-    ("mutation", "error_type"),
-    [
-        ("missing-stage", FileNotFoundError),
-        ("missing-metadata", FileNotFoundError),
-        ("duplicate-keys", StorageValidationError),
-        ("unknown-field", StorageValidationError),
-        ("mismatched-id", StorageValidationError),
-        ("invalid-acquisition", StorageValidationError),
-        ("outside-staging", StorageValidationError),
-        ("supplied-traversal", StorageValidationError),
-        ("root-traversal", StorageValidationError),
-    ],
-)
-def test_invalid_stage_before_network(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    mutation: str,
-    error_type: type[Exception],
-) -> None:
-    root = tmp_path.resolve() / "root"
-    stage = _create_source_stage(root, {"data/source": b"ok"})
-    supplied = stage
-    metadata_path = stage / "stage.json"
-    if mutation == "missing-stage":
-        supplied = stage.parent / "missing"
-    elif mutation == "missing-metadata":
-        metadata_path.unlink()
-    elif mutation == "duplicate-keys":
-        metadata_path.write_text(
-            '{"schema_version": 1, "schema_version": 1}', encoding="utf-8"
+@pytest.mark.parametrize("character", [" ", "\t", "\n", "\x01"])
+def test_redirect_rejects_raw_whitespace_and_controls(character: str) -> None:
+    handler = fetching._SafeRedirectHandler()
+    headers = HTTPMessage()
+    headers["Location"] = f"/tar{character}get"
+
+    with pytest.raises(fetching._UnsafeRedirectError):
+        handler.http_error_302(
+            Request("https://example.org/source"),
+            io.BytesIO(),
+            302,
+            "redirect",
+            headers,
         )
-    elif mutation == "outside-staging":
-        supplied = root / stage.name
-        shutil.copytree(stage, supplied)
-    elif mutation == "supplied-traversal":
-        supplied = stage.parent / ".." / ".staging" / stage.name
-    else:
-        metadata = _read_metadata(stage)
-        if mutation == "unknown-field":
-            metadata["unexpected"] = True
-        elif mutation == "mismatched-id":
-            metadata["artifact_id"] = "sha256:" + "0" * 64
-        elif mutation == "invalid-acquisition":
-            metadata["acquisition"] = {"files": "not a list"}
-        elif mutation == "root-traversal":
-            metadata["install_root"] = str(root / ".." / root.name)
-        _write_metadata(stage, metadata)
-    _forbid_network(monkeypatch)
-
-    with pytest.raises(error_type):
-        fetch_stage(supplied)
 
 
-@pytest.mark.parametrize("name", ["manifest.json", "receipt.json"])
-@pytest.mark.parametrize("is_directory", [False, True])
-def test_publication_metadata_rejected(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str, is_directory: bool
-) -> None:
-    stage = _create_source_stage(tmp_path.resolve() / "root", {"data/source": b"ok"})
-    path = stage / name
-    if is_directory:
-        path.mkdir()
-    else:
-        path.write_bytes(b"")
-    _forbid_network(monkeypatch)
-
-    with pytest.raises(VerificationError):
-        fetch_stage(stage)
-
-
-@pytest.mark.parametrize("mutation", ["destination-directory", "parent-file"])
-def test_wrong_destination_types_rejected(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mutation: str
-) -> None:
-    stage = _create_source_stage(tmp_path.resolve() / "root", {"data/source": b"ok"})
-    if mutation == "destination-directory":
-        (stage / "data/source").mkdir(parents=True)
-    else:
-        (stage / "data").write_bytes(b"not a directory")
-    _forbid_network(monkeypatch)
-
-    with pytest.raises(VerificationError):
-        fetch_stage(stage)
-
-
-@pytest.mark.parametrize(
-    "invalid_path",
-    [
-        "/absolute",
-        "data/../escape",
-        "stage.json/file",
-        "manifest.json",
-        "receipt.json/file",
-    ],
-)
-def test_invalid_specification_paths_do_not_write(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, invalid_path: str
-) -> None:
-    stage = _create_source_stage(tmp_path.resolve() / "root", {"data/source": b"ok"})
-    metadata = _read_metadata(stage)
-    specification = cast(dict[str, object], metadata["specification"])
-    files = cast(list[dict[str, object]], specification["files"])
-    files[0]["path"] = invalid_path
-    encoded = json.dumps(
-        specification, sort_keys=True, separators=(",", ":"), ensure_ascii=False
-    ).encode("utf-8")
-    new_id = "sha256:" + hashlib.sha256(encoded).hexdigest()
-    metadata["artifact_id"] = new_id
-    _write_metadata(stage, metadata)
-    renamed = stage.parent / f"sha256-{new_id[7:]}-renamed"
-    stage.rename(renamed)
-    before = _snapshot(renamed)
-    _forbid_network(monkeypatch)
-
-    with pytest.raises(StorageValidationError):
-        fetch_stage(renamed)
-
-    assert _snapshot(renamed) == before
-
-
-def test_index_stage_rejected(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    source = _source_specification({"data/source": b"source"})
-    source_id = artifact_id(source)
-    index: dict[str, object] = {
-        "schema_version": 1,
-        "kind": "index",
-        "name": "test-index",
-        "release": "1",
-        "inputs": [{"name": "source", "artifact_id": source_id}],
-        "builder": {"name": "test-builder", "version": "1", "parameters": {}},
-        "constraints": {"index_format": "test"},
-        "outputs": {
-            "tool_path": {"path": "data/index", "type": "prefix"},
-            "required": [{"path": "data/index.bin", "type": "file"}],
-        },
-    }
-    index_id = artifact_id(index)
-    lockfile: dict[str, object] = {
-        "schema_version": 1,
-        "artifacts": {
-            source_id: {"specification": source},
-            index_id: {"specification": index},
-        },
-        "requirements": {"index": {"acceptable": [index_id]}},
-    }
-    stage = create_stage(lockfile, index_id, tmp_path.resolve() / "root").path
-    _forbid_network(monkeypatch)
-
-    with pytest.raises(StorageValidationError, match="source"):
-        fetch_stage(stage)
-
-
-@pytest.mark.parametrize("kind", ["stage", "ancestor"])
-def test_stage_path_symlinks_rejected(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str
-) -> None:
-    root = tmp_path.resolve() / "root"
-    stage = _create_source_stage(root, {"data/source": b"ok"})
-    if kind == "stage":
-        supplied = stage.parent / "linked-stage"
-        _symlink(supplied, stage, directory=True)
-    else:
-        link = tmp_path.resolve() / "linked-root"
-        _symlink(link, root, directory=True)
-        supplied = link / ".staging" / stage.name
-    _forbid_network(monkeypatch)
-
-    with pytest.raises(StorageValidationError):
-        fetch_stage(supplied)
-
-
-@pytest.mark.parametrize("kind", ["parent", "destination", "dangling", "unrelated"])
-def test_output_symlinks_rejected(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str
-) -> None:
-    stage = _create_source_stage(tmp_path.resolve() / "root", {"data/source": b"ok"})
-    outside = tmp_path.resolve() / "outside"
-    outside.mkdir()
-    if kind == "parent":
-        _symlink(stage / "data", outside, directory=True)
-    elif kind == "unrelated":
-        _symlink(stage / "unrelated", outside, directory=True)
-    else:
-        (stage / "data").mkdir()
-        target = outside / "target"
-        if kind == "destination":
-            target.write_bytes(b"ok")
-        _symlink(stage / "data/source", target)
-    _forbid_network(monkeypatch)
-
-    with pytest.raises(VerificationError):
-        fetch_stage(stage)
-
-
-def test_fifo_rejected_without_opening(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    mkfifo = getattr(os, "mkfifo", None)
-    if mkfifo is None:
-        pytest.skip("FIFO creation is unavailable")
-    stage = _create_source_stage(tmp_path.resolve() / "root", {"data/source": b"ok"})
-    try:
-        mkfifo(stage / "unrelated-fifo")
-    except (NotImplementedError, OSError) as error:
-        pytest.skip(f"FIFO creation is unavailable: {error}")
-    _forbid_network(monkeypatch)
-
-    with pytest.raises(VerificationError):
-        fetch_stage(stage)
-
-
-def _two_mirror_stage(tmp_path: Path, server: ServerState) -> Path:
-    server.responses.update(
-        {"/first": Response(body=b"ok"), "/second": Response(body=b"ok")}
-    )
-    return _create_source_stage(
-        tmp_path.resolve() / "root",
-        {"data/source": b"ok"},
-        {"data/source": [server.url("/first"), server.url("/second")]},
-    )
-
-
-def test_temporary_creation_failure_does_not_fallback(
+def test_temporary_creation_failure(
     tmp_path: Path, http_server: ServerState, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    stage = _two_mirror_stage(tmp_path, http_server)
+    definition = _definition(
+        {"data/source": b"ok"}, {"data/source": http_server.url("/source")}
+    )
+    stages: list[Path] = []
+    _capture_stages(monkeypatch, stages)
 
     def fail(*args: object, **kwargs: object) -> NoReturn:
         raise OSError("simulated temporary creation failure")
 
     monkeypatch.setattr(fetching.tempfile, "mkstemp", fail)
-    with pytest.raises(OSError, match="simulated temporary creation failure"):
-        fetch_stage(stage)
+    with pytest.raises(OSError, match="simulated temporary creation failure") as error:
+        fetch(definition, tmp_path / "root")
 
+    assert len(stages) == 1
+    _assert_retained_stage(error.value, stages[0])
     assert http_server.requests == []
-    assert not (stage / "data/source").exists()
-    _assert_no_temporary_files(stage)
+    assert not (stages[0] / "inputs" / "data/source").exists()
+    _assert_no_temporary_files(stages[0])
 
 
 class _FailingWriteStream:
@@ -761,67 +709,93 @@ class _FailingWriteStream:
         raise OSError("simulated write failure")
 
 
-def test_local_write_failure_does_not_fallback(
+def test_local_write_failure(
     tmp_path: Path, http_server: ServerState, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    stage = _two_mirror_stage(tmp_path, http_server)
+    http_server.responses["/source"] = Response(body=b"ok")
+    definition = _definition(
+        {"data/source": b"ok"}, {"data/source": http_server.url("/source")}
+    )
+    stages: list[Path] = []
+    _capture_stages(monkeypatch, stages)
     original_fdopen = fetching.os.fdopen
 
     def failing_fdopen(descriptor: int, mode: str) -> _FailingWriteStream:
         return _FailingWriteStream(cast(IO[bytes], original_fdopen(descriptor, mode)))
 
     monkeypatch.setattr(fetching.os, "fdopen", failing_fdopen)
-    with pytest.raises(OSError, match="simulated write failure"):
-        fetch_stage(stage)
+    with pytest.raises(OSError, match="simulated write failure") as error:
+        fetch(definition, tmp_path / "root")
 
-    assert http_server.requests == ["/first"]
-    assert not (stage / "data/source").exists()
-    _assert_no_temporary_files(stage)
+    assert len(stages) == 1
+    _assert_retained_stage(error.value, stages[0])
+    assert http_server.requests == ["/source"]
+    assert not (stages[0] / "inputs" / "data/source").exists()
+    _assert_no_temporary_files(stages[0])
 
 
-def test_rename_failure_does_not_fallback(
+def test_rename_failure(
     tmp_path: Path, http_server: ServerState, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    stage = _two_mirror_stage(tmp_path, http_server)
+    http_server.responses["/source"] = Response(body=b"ok")
+    definition = _definition(
+        {"data/source": b"ok"}, {"data/source": http_server.url("/source")}
+    )
+    stages: list[Path] = []
+    _capture_stages(monkeypatch, stages)
 
     def fail(*args: object, **kwargs: object) -> NoReturn:
         raise OSError("simulated rename failure")
 
     monkeypatch.setattr(fetching.os, "rename", fail)
-    with pytest.raises(OSError, match="simulated rename failure"):
-        fetch_stage(stage)
+    with pytest.raises(OSError, match="simulated rename failure") as error:
+        fetch(definition, tmp_path / "root")
 
-    assert http_server.requests == ["/first"]
-    assert not (stage / "data/source").exists()
-    _assert_no_temporary_files(stage)
+    assert len(stages) == 1
+    _assert_retained_stage(error.value, stages[0])
+    assert http_server.requests == ["/source"]
+    assert not (stages[0] / "inputs" / "data/source").exists()
+    _assert_no_temporary_files(stages[0])
 
 
 def test_destination_appears_during_transfer(
     tmp_path: Path, http_server: ServerState, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    stage = _two_mirror_stage(tmp_path, http_server)
+    http_server.responses["/source"] = Response(body=b"ok")
+    definition = _definition(
+        {"data/source": b"ok"}, {"data/source": http_server.url("/source")}
+    )
+    stages: list[Path] = []
+    _capture_stages(monkeypatch, stages)
     original_download = fetching._download
 
     def competing_download(
-        opener: fetching.OpenerDirector, url: str, temporary: Path, descriptor: int
+        opener: fetching.OpenerDirector, url: str, descriptor: int
     ) -> tuple[int, str]:
-        result = original_download(opener, url, temporary, descriptor)
-        (stage / "data/source").write_bytes(b"competing")
+        result = original_download(opener, url, descriptor)
+        _write_file(stages[0] / "inputs", "data/source", b"competing")
         return result
 
     monkeypatch.setattr(fetching, "_download", competing_download)
-    with pytest.raises(FileExistsError, match="data/source"):
-        fetch_stage(stage)
+    with pytest.raises(FileExistsError, match="data/source") as error:
+        fetch(definition, tmp_path / "root")
 
-    assert http_server.requests == ["/first"]
-    assert (stage / "data/source").read_bytes() == b"competing"
-    _assert_no_temporary_files(stage)
+    assert len(stages) == 1
+    _assert_retained_stage(error.value, stages[0])
+    assert http_server.requests == ["/source"]
+    assert (stages[0] / "inputs" / "data/source").read_bytes() == b"competing"
+    _assert_no_temporary_files(stages[0])
 
 
 def test_cleanup_failure_preserves_original_cause(
     tmp_path: Path, http_server: ServerState, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    stage = _two_mirror_stage(tmp_path, http_server)
+    http_server.responses["/source"] = Response(body=b"ok")
+    definition = _definition(
+        {"data/source": b"ok"}, {"data/source": http_server.url("/source")}
+    )
+    stages: list[Path] = []
+    _capture_stages(monkeypatch, stages)
     original_unlink = Path.unlink
     rename_error = OSError("simulated rename failure")
 
@@ -837,12 +811,210 @@ def test_cleanup_failure_preserves_original_cause(
         patches.setattr(fetching.os, "rename", fail_rename)
         patches.setattr(Path, "unlink", fail_temporary_unlink)
         with pytest.raises(OSError, match="simulated cleanup failure") as error:
-            fetch_stage(stage)
+            fetch(definition, tmp_path / "root")
 
+    assert len(stages) == 1
+    _assert_retained_stage(error.value, stages[0])
     assert error.value.__cause__ is rename_error
-    assert http_server.requests == ["/first"]
-    assert not (stage / "data/source").exists()
-    retained = list(stage.rglob(".dbmgr-fetch-*"))
+    assert http_server.requests == ["/source"]
+    assert not (stages[0] / "inputs" / "data/source").exists()
+    retained = list(stages[0].rglob(".dbmgr-fetch-*"))
     assert len(retained) == 1
     retained[0].unlink()
-    _assert_no_temporary_files(stage)
+    _assert_no_temporary_files(stages[0])
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        "name",
+        "version",
+        "empty-downloads",
+        "duplicate-path",
+        "file-ancestor",
+        "absolute-path",
+        "traversal-path",
+        "backslash-path",
+        "checksum",
+        "credentials",
+        "control-url",
+        "unknown-root-field",
+        "unknown-download-field",
+    ],
+)
+def test_invalid_declarations_fail_before_writes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mutation: str
+) -> None:
+    definition = _definition(
+        {"data/source": b"source"}, {"data/source": "https://example.org/source"}
+    )
+    downloads = cast(list[dict[str, object]], definition["downloads"])
+    if mutation == "name":
+        definition["name"] = "../invalid"
+    elif mutation == "version":
+        definition["version"] = ""
+    elif mutation == "empty-downloads":
+        definition["downloads"] = []
+    elif mutation == "duplicate-path":
+        downloads.append(deepcopy(downloads[0]))
+    elif mutation == "file-ancestor":
+        entry = deepcopy(downloads[0])
+        entry["path"] = "data/source/child"
+        downloads.append(entry)
+    elif mutation == "absolute-path":
+        downloads[0]["path"] = "/absolute"
+    elif mutation == "traversal-path":
+        downloads[0]["path"] = "data/../escape"
+    elif mutation == "backslash-path":
+        downloads[0]["path"] = "data\\source"
+    elif mutation == "checksum":
+        downloads[0]["sha256"] = "A" * 64
+    elif mutation == "credentials":
+        downloads[0]["url"] = "https://user:password@example.org/source"
+    elif mutation == "control-url":
+        downloads[0]["url"] = "https://example.org/\x01source"
+    elif mutation == "unknown-root-field":
+        definition["unknown"] = True
+    elif mutation == "unknown-download-field":
+        downloads[0]["unknown"] = True
+    root = tmp_path / "root"
+    _forbid_network(monkeypatch)
+
+    with pytest.raises(DefinitionValidationError):
+        fetch(definition, root)
+
+    assert not root.exists()
+
+
+@pytest.mark.parametrize("name", ["manifest.json", "stage.json", "receipt.json"])
+def test_metadata_names_are_valid_input_paths(
+    tmp_path: Path, http_server: ServerState, name: str
+) -> None:
+    http_server.responses["/input"] = Response(body=b"input")
+    definition = _definition({name: b"input"}, {name: http_server.url("/input")})
+
+    result = fetch(definition, tmp_path / "root")
+
+    assert result.stage is not None
+    assert (result.stage / "inputs" / name).read_bytes() == b"input"
+    assert http_server.requests == ["/input"]
+
+
+@pytest.mark.parametrize("kind", ["empty", "nul", "dot", "parent"])
+def test_invalid_roots_fail_before_writes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    definition = _definition(
+        {"input": b"input"}, {"input": "https://example.org/input"}
+    )
+    monkeypatch.chdir(tmp_path)
+    if kind == "empty":
+        root = ""
+    elif kind == "nul":
+        root = "invalid\0root"
+    elif kind == "dot":
+        root = f"root{os.sep}.{os.sep}child"
+    else:
+        root = f"root{os.sep}..{os.sep}child"
+    _forbid_network(monkeypatch)
+
+    with pytest.raises(StorageValidationError):
+        fetch(definition, root)
+
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "symlink-root",
+        "dangling-root",
+        "file-root",
+        "symlink-name",
+        "file-name",
+        "symlink-version",
+        "file-version",
+    ],
+)
+def test_unsafe_managed_components_fail_without_mutation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    definition = _definition(
+        {"input": b"input"}, {"input": "https://example.org/input"}
+    )
+    root = tmp_path / "root"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    if kind == "symlink-root":
+        _symlink(root, outside, directory=True)
+    elif kind == "dangling-root":
+        _symlink(root, tmp_path / "missing", directory=True)
+    elif kind == "file-root":
+        root.write_bytes(b"obstruction")
+    elif kind in ("symlink-name", "file-name"):
+        root.mkdir()
+        name = root / "test-source"
+        if kind == "symlink-name":
+            _symlink(name, outside, directory=True)
+        else:
+            name.write_bytes(b"obstruction")
+    else:
+        name = root / "test-source"
+        name.mkdir(parents=True)
+        version = name / "1"
+        if kind == "symlink-version":
+            _symlink(version, outside, directory=True)
+        else:
+            version.write_bytes(b"obstruction")
+    before = _snapshot(tmp_path)
+    _forbid_network(monkeypatch)
+    _forbid_stage_creation(monkeypatch)
+
+    with pytest.raises(VerificationError):
+        fetch(definition, root)
+
+    assert _snapshot(tmp_path) == before
+    assert list(outside.iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    "obstruction",
+    ["symlink-inputs", "file-inputs", "symlink-parent", "file-parent"],
+)
+def test_generated_input_obstructions(
+    tmp_path: Path,
+    http_server: ServerState,
+    monkeypatch: pytest.MonkeyPatch,
+    obstruction: str,
+) -> None:
+    http_server.responses["/source"] = Response(body=b"ok")
+    definition = _definition(
+        {"data/source": b"ok"}, {"data/source": http_server.url("/source")}
+    )
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    stages: list[Path] = []
+
+    def mutate(stage: Path) -> None:
+        inputs = stage / "inputs"
+        if obstruction == "symlink-inputs":
+            inputs.rmdir()
+            _symlink(inputs, outside, directory=True)
+        elif obstruction == "file-inputs":
+            inputs.rmdir()
+            inputs.write_bytes(b"obstruction")
+        elif obstruction == "symlink-parent":
+            _symlink(inputs / "data", outside, directory=True)
+        else:
+            (inputs / "data").write_bytes(b"obstruction")
+
+    _capture_stages(monkeypatch, stages, mutate)
+
+    with pytest.raises(VerificationError) as error:
+        fetch(definition, tmp_path / "root")
+
+    assert len(stages) == 1
+    _assert_retained_stage(error.value, stages[0])
+    assert http_server.requests == []
+    assert list(outside.iterdir()) == []
+    _assert_no_temporary_files(stages[0])

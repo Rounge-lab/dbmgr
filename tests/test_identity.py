@@ -1,11 +1,9 @@
-import hashlib
-
 import pytest
 
-from dbmgr.identity import artifact_id, canonical_specification_bytes
+from dbmgr.identity import canonical_specification_bytes
 
 
-def test_canonical_bytes_and_id_for_nested_object() -> None:
+def test_canonical_bytes_for_nested_object() -> None:
     specification = {
         "z": {"text": "café"},
         "a": [True, None, 3],
@@ -13,23 +11,24 @@ def test_canonical_bytes_and_id_for_nested_object() -> None:
     expected_bytes = b'{"a":[true,null,3],"z":{"text":"caf\xc3\xa9"}}'
 
     assert canonical_specification_bytes(specification) == expected_bytes
-    assert artifact_id(specification) == (
-        "sha256:" + hashlib.sha256(expected_bytes).hexdigest()
-    )
 
 
-def test_mapping_order_does_not_change_id() -> None:
+def test_mapping_order_does_not_change_canonical_bytes() -> None:
     first = {"outer": {"a": 1, "b": 2}, "value": "same"}
     second = {"value": "same", "outer": {"b": 2, "a": 1}}
 
-    assert artifact_id(first) == artifact_id(second)
+    assert canonical_specification_bytes(first) == canonical_specification_bytes(second)
 
 
-def test_array_order_and_value_changes_change_id() -> None:
+def test_array_order_and_value_changes_change_canonical_bytes() -> None:
     original = {"items": [1, 2, 3], "value": "first"}
 
-    assert artifact_id(original) != artifact_id({"items": [3, 2, 1], "value": "first"})
-    assert artifact_id(original) != artifact_id({"items": [1, 2, 3], "value": "other"})
+    assert canonical_specification_bytes(original) != canonical_specification_bytes(
+        {"items": [3, 2, 1], "value": "first"}
+    )
+    assert canonical_specification_bytes(original) != canonical_specification_bytes(
+        {"items": [1, 2, 3], "value": "other"}
+    )
 
 
 def test_accepts_integers_booleans_and_null() -> None:

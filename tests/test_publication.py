@@ -1,92 +1,67 @@
 import hashlib
 import json
 import multiprocessing
-from datetime import datetime, timedelta
+import os
 from pathlib import Path
 from typing import Any, cast
 
 import pytest
 
-from dbmgr import __version__
+import dbmgr.publication as publication
 from dbmgr.cli import main
-from dbmgr.identity import artifact_id
 from dbmgr.manifest import validate_manifest
 from dbmgr.publication import PublicationConflictError, publish_stage
 from dbmgr.storage import StorageValidationError, artifact_directory, create_stage
 from dbmgr.verification import VerificationError
 
-CONTENTS = b"source fixture\n"
+CONTENTS = b"transformed fixture\n"
+NAME = "source"
+VERSION = "1"
 
 
-@pytest.fixture
-def source_lockfile() -> dict[str, object]:
-    specification: dict[str, object] = {
-        "schema_version": 1,
-        "kind": "source",
-        "name": "source",
-        "release": "1",
-        "files": [
+def declaration() -> dict[str, object]:
+    return {
+        "name": NAME,
+        "version": VERSION,
+        "downloads": [
             {
-                "path": "data/source.txt",
-                "sha256": hashlib.sha256(CONTENTS).hexdigest(),
-                "checksum_origin": "upstream",
+                "path": "input.txt",
+                "url": "https://example.org/input.txt",
+                "sha256": hashlib.sha256(b"input fixture\n").hexdigest(),
             }
         ],
-        "outputs": {
-            "tool_path": {"path": "data", "type": "directory"},
-            "required": [{"path": "data/source.txt", "type": "file"}],
-        },
-    }
-    selected_id = artifact_id(specification)
-    return {
-        "schema_version": 1,
-        "artifacts": {selected_id: {"specification": specification}},
-        "requirements": {"source": {"acceptable": [selected_id]}},
     }
 
 
-def make_stage(root: Path, lockfile: dict[str, object]) -> Path:
-    artifacts = lockfile["artifacts"]
-    assert isinstance(artifacts, dict)
-    selected_id = next(iter(artifacts))
-    stage = create_stage(lockfile, selected_id, root).path
-    (stage / "data").mkdir()
-    (stage / "data/source.txt").write_bytes(CONTENTS)
+def make_stage(
+    root: Path,
+    *,
+    definition: dict[str, object] | None = None,
+    contents: bytes = CONTENTS,
+) -> Path:
+    stage = create_stage(
+        declaration() if definition is None else definition,
+        root,
+    ).path
+    inputs = stage / "inputs"
+    outputs = stage / "outputs"
+    scratch = stage / "scratch"
+    (inputs / "input.txt").write_bytes(b"input fixture\n")
+    (outputs / "data" / "empty").mkdir(parents=True)
+    (outputs / "data" / "result.txt").write_bytes(contents)
+    (outputs / "data" / "manifest.json").write_bytes(b"nested manifest")
+    (outputs / "standalone.txt").write_bytes(b"standalone")
+    (outputs / "unselected.txt").write_bytes(b"unselected")
+    (scratch / "temporary.txt").write_bytes(b"temporary")
     return stage
 
 
-def make_index_stage(root: Path, source_lockfile: dict[str, object]) -> Path:
-    artifacts = cast(dict[str, object], source_lockfile["artifacts"])
-    source_id = next(iter(artifacts))
-    specification: dict[str, object] = {
-        "schema_version": 1,
-        "kind": "index",
-        "name": "index",
-        "release": "1",
-        "inputs": [{"name": "source", "artifact_id": source_id}],
-        "builder": {"name": "builder", "version": "1", "parameters": {}},
-        "outputs": {
-            "tool_path": {"path": "data/index", "type": "prefix"},
-            "required": [
-                {"path": "data/index.lookup", "type": "file"},
-                {"path": "data/index.data", "type": "file"},
-            ],
-        },
-    }
-    selected_id = artifact_id(specification)
-    lockfile: dict[str, object] = {
-        "schema_version": 1,
-        "artifacts": {
-            source_id: artifacts[source_id],
-            selected_id: {"specification": specification},
-        },
-        "requirements": {"index": {"acceptable": [selected_id]}},
-    }
-    stage = create_stage(lockfile, selected_id, root).path
-    (stage / "data").mkdir()
-    (stage / "data/index.lookup").write_bytes(b"lookup")
-    (stage / "data/index.data").write_bytes(b"index data")
-    return stage
+def publish_fixture(stage: Path) -> Any:
+    return publish_stage(
+        stage,
+        files=("standalone.txt",),
+        directories=("data",),
+    )
 
 
 def _publication_worker(stage: str, start: Any, results: Any) -> None:
@@ -95,10 +70,14 @@ def _publication_worker(stage: str, start: Any, results: Any) -> None:
         results.put(("error", "timed out waiting for start"))
         return
     try:
-        result = publish_stage(stage)
-        results.put((result.status, str(result.path), result.content_digest))
+        result = publish_stage(
+            stage,
+            files=("standalone.txt",),
+            directories=("data",),
+        )
+        results.put((result.status, str(result.path)))
     except Exception as error:
-        results.put(("error", repr(error)))
+        results.put(("error", type(error).__name__, str(error)))
 
 
 def _join_process(process: Any) -> None:
@@ -108,73 +87,7 @@ def _join_process(process: Any) -> None:
         process.join(timeout=5)
 
 
-def test_publish_source(tmp_path: Path, source_lockfile: dict[str, object]) -> None:
-    root = tmp_path.resolve() / "root"
-    stage = make_stage(root, source_lockfile)
-    (stage / "data/manifest.json").write_bytes(b"nested")
-    original_metadata = (stage / "stage.json").read_bytes()
-
-    result = publish_stage(stage)
-
-    assert result.status == "published"
-    assert result.path == artifact_directory(root, result.artifact_id)
-    assert not stage.exists()
-    assert (result.path / "data/source.txt").read_bytes() == CONTENTS
-    assert (result.path / "stage.json").read_bytes() == original_metadata
-    manifest = json.loads((result.path / "manifest.json").read_text(encoding="utf-8"))
-    validate_manifest(manifest)
-    assert manifest["content_digest"] == result.content_digest
-    assert [entry["path"] for entry in manifest["inventory"]] == [
-        "data/manifest.json",
-        "data/source.txt",
-    ]
-    receipt = json.loads((result.path / "receipt.json").read_text(encoding="utf-8"))
-    assert set(receipt) == {
-        "schema_version",
-        "operation",
-        "timestamp",
-        "package_version",
-        "verification",
-    }
-    assert receipt["schema_version"] == 1
-    assert receipt["operation"] == "published"
-    assert receipt["package_version"] == __version__
-    assert datetime.fromisoformat(receipt["timestamp"]).utcoffset() == timedelta(0)
-    assert receipt["verification"] == {
-        "level": "full",
-        "content_digest": result.content_digest,
-    }
-
-
-def test_publish_index_with_absent_prefix(
-    tmp_path: Path, source_lockfile: dict[str, object]
-) -> None:
-    root = tmp_path.resolve() / "root"
-    stage = make_index_stage(root, source_lockfile)
-
-    result = publish_stage(stage)
-
-    assert result.status == "published"
-    assert not stage.exists()
-    assert not (result.path / "data/index").exists()
-    assert (result.path / "data/index.lookup").read_bytes() == b"lookup"
-    assert (result.path / "data/index.data").read_bytes() == b"index data"
-    manifest = json.loads((result.path / "manifest.json").read_text(encoding="utf-8"))
-    validate_manifest(manifest)
-    assert manifest["artifact_id"] == result.artifact_id
-    assert manifest["content_digest"] == result.content_digest
-    assert manifest["tool_path"] == {"path": "data/index", "type": "prefix"}
-    assert [entry["path"] for entry in manifest["inventory"]] == [
-        "data/index.data",
-        "data/index.lookup",
-    ]
-
-
-def test_concurrent_identical_publishers(
-    tmp_path: Path, source_lockfile: dict[str, object]
-) -> None:
-    root = tmp_path.resolve() / "root"
-    stages = [make_stage(root, source_lockfile) for _ in range(2)]
+def _run_publishers(stages: list[Path]) -> list[Any]:
     context = multiprocessing.get_context("spawn")
     start = context.Event()
     results = context.Queue()
@@ -199,322 +112,493 @@ def test_concurrent_identical_publishers(
         results.join_thread()
 
     assert all(process.exitcode == 0 for process in processes)
-    assert sorted(item[0] for item in outcomes) == ["already_published", "published"]
-    assert outcomes[0][1:] == outcomes[1][1:]
+    return outcomes
+
+
+def _make_symlink(link: Path, target: Path, *, directory: bool = False) -> None:
+    try:
+        link.symlink_to(target, target_is_directory=directory)
+    except (NotImplementedError, OSError) as error:
+        pytest.skip(f"symlink creation unavailable: {error}")
+
+
+def test_publish_selected_outputs(tmp_path: Path) -> None:
+    root = tmp_path / "root"
+    stage = make_stage(root)
+
+    result = publish_fixture(stage)
+
+    assert result.status == "published"
+    assert result.path == artifact_directory(root, NAME, VERSION)
+    assert result.path.is_absolute()
+    assert not stage.exists()
+    assert (result.path / "data" / "result.txt").read_bytes() == CONTENTS
+    assert (result.path / "data" / "manifest.json").read_bytes() == b"nested manifest"
+    assert (result.path / "data" / "empty").is_dir()
+    assert (result.path / "standalone.txt").read_bytes() == b"standalone"
+    assert not (result.path / "unselected.txt").exists()
+    assert not (result.path / "inputs").exists()
+    assert not (result.path / "outputs").exists()
+    assert not (result.path / "scratch").exists()
+    assert not (result.path / "stage.json").exists()
+    assert not (result.path / "receipt.json").exists()
+
+    manifest = json.loads((result.path / "manifest.json").read_text(encoding="utf-8"))
+    validate_manifest(manifest)
+    assert manifest["schema_version"] == 2
+    assert manifest["declaration"] == declaration()
+    assert manifest["outputs"] == [
+        {"path": "data", "type": "directory"},
+        {"path": "standalone.txt", "type": "file"},
+    ]
+    assert manifest["directories"] == ["data", "data/empty"]
+    assert manifest["inventory"] == [
+        {
+            "path": "data/manifest.json",
+            "size": len(b"nested manifest"),
+            "sha256": hashlib.sha256(b"nested manifest").hexdigest(),
+        },
+        {
+            "path": "data/result.txt",
+            "size": len(CONTENTS),
+            "sha256": hashlib.sha256(CONTENTS).hexdigest(),
+        },
+        {
+            "path": "standalone.txt",
+            "size": len(b"standalone"),
+            "sha256": hashlib.sha256(b"standalone").hexdigest(),
+        },
+    ]
+
+
+def test_file_selector_preserves_ancestor_directories(tmp_path: Path) -> None:
+    root = tmp_path / "root"
+    stage = make_stage(root)
+
+    result = publish_stage(stage, files=("data/result.txt",))
+
+    assert (result.path / "data" / "result.txt").read_bytes() == CONTENTS
+    assert not (result.path / "data" / "empty").exists()
+    assert not (result.path / "data" / "manifest.json").exists()
+    manifest = json.loads((result.path / "manifest.json").read_text(encoding="utf-8"))
+    validate_manifest(manifest)
+    assert manifest["outputs"] == [{"path": "data/result.txt", "type": "file"}]
+    assert manifest["directories"] == ["data"]
+    assert [entry["path"] for entry in manifest["inventory"]] == ["data/result.txt"]
+
+
+def test_empty_directory_can_be_published(tmp_path: Path) -> None:
+    root = tmp_path / "root"
+    stage = make_stage(root)
+
+    result = publish_stage(stage, directories=("data/empty",))
+
+    assert (result.path / "data" / "empty").is_dir()
+    manifest = json.loads((result.path / "manifest.json").read_text(encoding="utf-8"))
+    validate_manifest(manifest)
+    assert manifest["directories"] == ["data", "data/empty"]
+    assert manifest["inventory"] == []
+
+
+def test_identical_publication_reuses_installation_and_cleans_stage(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "root"
+    first = make_stage(root)
+    second = make_stage(root)
+
+    published = publish_fixture(first)
+    repeated = publish_fixture(second)
+
+    assert published.status == "published"
+    assert repeated.status == "already_exists"
+    assert repeated.path == published.path
+    assert not first.exists()
+    assert not second.exists()
+    assert (published.path / "data" / "result.txt").read_bytes() == CONTENTS
+
+
+def test_unselected_changes_do_not_prevent_reuse(tmp_path: Path) -> None:
+    root = tmp_path / "root"
+    first = make_stage(root)
+    second = make_stage(root)
+    (second / "outputs" / "unselected.txt").write_bytes(b"different")
+    (second / "scratch" / "temporary.txt").write_bytes(b"different scratch")
+
+    published = publish_fixture(first)
+    repeated = publish_fixture(second)
+
+    assert repeated.status == "already_exists"
+    assert repeated.path == published.path
+    assert not second.exists()
+    assert not (published.path / "unselected.txt").exists()
+
+
+def test_concurrent_identical_publishers(tmp_path: Path) -> None:
+    root = tmp_path / "root"
+    stages = [make_stage(root) for _ in range(2)]
+
+    outcomes = _run_publishers(stages)
+
+    assert sorted(item[0] for item in outcomes) == ["already_exists", "published"]
+    assert outcomes[0][1] == outcomes[1][1]
     destination = Path(outcomes[0][1])
-    assert (destination / "data/source.txt").read_bytes() == CONTENTS
+    assert destination == artifact_directory(root, NAME, VERSION)
+    assert (destination / "data" / "result.txt").read_bytes() == CONTENTS
+    assert all(not stage.exists() for stage in stages)
+
+
+def test_concurrent_different_publishers_conflict(tmp_path: Path) -> None:
+    root = tmp_path / "root"
+    stages = [
+        make_stage(root, contents=b"first output"),
+        make_stage(root, contents=b"second output"),
+    ]
+
+    outcomes = _run_publishers(stages)
+
+    assert sorted(item[0] for item in outcomes) == ["error", "published"]
+    failure = next(item for item in outcomes if item[0] == "error")
+    assert failure[1] == "PublicationConflictError"
+    destination = artifact_directory(root, NAME, VERSION)
+    assert (destination / "data" / "result.txt").read_bytes() in {
+        b"first output",
+        b"second output",
+    }
     assert sum(stage.exists() for stage in stages) == 1
 
 
-def test_identical_stage_is_retained(
-    tmp_path: Path, source_lockfile: dict[str, object]
-) -> None:
-    root = tmp_path.resolve() / "root"
-    first = make_stage(root, source_lockfile)
-    second = make_stage(root, source_lockfile)
-    before = {
-        path.relative_to(second): path.read_bytes()
-        for path in second.rglob("*")
-        if path.is_file()
-    }
+@pytest.mark.parametrize("difference", ["contents", "selectors", "declaration"])
+def test_different_publication_conflicts(tmp_path: Path, difference: str) -> None:
+    root = tmp_path / "root"
+    first = make_stage(root)
+    changed_definition = declaration()
+    downloads = cast(list[dict[str, object]], changed_definition["downloads"])
+    downloads[0]["url"] = "https://example.org/different.txt"
+    second = make_stage(
+        root,
+        definition=changed_definition if difference == "declaration" else None,
+        contents=b"different" if difference == "contents" else CONTENTS,
+    )
+    published = publish_fixture(first)
 
-    published = publish_stage(first)
-    repeated = publish_stage(second)
-
-    assert repeated.status == "already_published"
-    assert repeated.path == published.path
-    assert repeated.content_digest == published.content_digest
-    assert {
-        path.relative_to(second): path.read_bytes()
-        for path in second.rglob("*")
-        if path.is_file()
-    } == before
-
-
-def test_extra_file_conflicts(
-    tmp_path: Path, source_lockfile: dict[str, object]
-) -> None:
-    root = tmp_path.resolve() / "root"
-    first = make_stage(root, source_lockfile)
-    second = make_stage(root, source_lockfile)
-    result = publish_stage(first)
-    (second / "data/extra").write_bytes(b"extra")
-
-    with pytest.raises(PublicationConflictError, match="retained stage"):
-        publish_stage(second)
+    with pytest.raises(PublicationConflictError):
+        if difference == "selectors":
+            publish_stage(second, directories=("data",))
+        else:
+            publish_fixture(second)
 
     assert second.is_dir()
-    assert (result.path / "data/source.txt").read_bytes() == CONTENTS
-    assert not (result.path / "data/extra").exists()
+    assert (published.path / "data" / "result.txt").read_bytes() == CONTENTS
+    assert (published.path / "standalone.txt").read_bytes() == b"standalone"
 
 
-def test_different_index_bytes_conflict(
-    tmp_path: Path, source_lockfile: dict[str, object]
+@pytest.mark.parametrize(
+    "damage",
+    [
+        "missing-manifest",
+        "invalid-json",
+        "old-schema",
+        "missing-file",
+        "changed-file",
+        "extra-file",
+        "missing-directory",
+        "extra-directory",
+    ],
+)
+def test_corrupt_existing_installation_is_verification_failure(
+    tmp_path: Path, damage: str
 ) -> None:
-    root = tmp_path.resolve() / "root"
-    first = make_index_stage(root, source_lockfile)
-    second = make_index_stage(root, source_lockfile)
-    published = publish_stage(first)
-    (second / "data/index.data").write_bytes(b"different build")
-
-    with pytest.raises(PublicationConflictError, match="retained stage"):
-        publish_stage(second)
-
-    assert (second / "data/index.data").read_bytes() == b"different build"
-    assert (published.path / "data/index.data").read_bytes() == b"index data"
-
-
-@pytest.mark.parametrize("failure", ["changed", "missing", "extra"])
-def test_corrupt_existing_artifact_conflicts(
-    tmp_path: Path, source_lockfile: dict[str, object], failure: str
-) -> None:
-    root = tmp_path.resolve() / "root"
-    first = make_stage(root, source_lockfile)
-    second = make_stage(root, source_lockfile)
-    published = publish_stage(first)
-    output = published.path / "data/source.txt"
-    if failure == "changed":
-        output.write_bytes(b"corrupt")
-    elif failure == "missing":
-        output.unlink()
-    else:
-        (published.path / "data/extra").write_bytes(b"extra")
-
-    with pytest.raises(PublicationConflictError, match="retained stage"):
-        publish_stage(second)
-
-    assert (second / "data/source.txt").read_bytes() == CONTENTS
-    assert not (second / "manifest.json").exists()
-
-
-@pytest.mark.parametrize("failure", ["missing", "invalid_json", "invalid_schema"])
-def test_invalid_existing_manifest_conflicts(
-    tmp_path: Path, source_lockfile: dict[str, object], failure: str
-) -> None:
-    root = tmp_path.resolve() / "root"
-    first = make_stage(root, source_lockfile)
-    second = make_stage(root, source_lockfile)
-    published = publish_stage(first)
+    root = tmp_path / "root"
+    first = make_stage(root)
+    second = make_stage(root)
+    published = publish_fixture(first)
     manifest = published.path / "manifest.json"
-    if failure == "missing":
+    output = published.path / "data" / "result.txt"
+
+    if damage == "missing-manifest":
         manifest.unlink()
-    elif failure == "invalid_json":
+    elif damage == "invalid-json":
         manifest.write_text("{", encoding="utf-8")
-    else:
-        manifest.write_text('{"schema_version": 1}', encoding="utf-8")
-
-    with pytest.raises(PublicationConflictError, match="retained stage"):
-        publish_stage(second)
-
-    assert (second / "data/source.txt").read_bytes() == CONTENTS
-    assert (published.path / "data/source.txt").read_bytes() == CONTENTS
-
-
-@pytest.mark.parametrize("failure", ["missing", "checksum"])
-def test_invalid_outputs_are_not_published(
-    tmp_path: Path, source_lockfile: dict[str, object], failure: str
-) -> None:
-    stage = make_stage(tmp_path.resolve() / "root", source_lockfile)
-    output = stage / "data/source.txt"
-    if failure == "missing":
+    elif damage == "old-schema":
+        manifest.write_text('{"schema_version":1}', encoding="utf-8")
+    elif damage == "missing-file":
         output.unlink()
+    elif damage == "changed-file":
+        output.write_bytes(b"x" * len(CONTENTS))
+    elif damage == "extra-file":
+        (published.path / "data" / "extra").write_bytes(b"extra")
+    elif damage == "missing-directory":
+        (published.path / "data" / "empty").rmdir()
     else:
-        output.write_bytes(b"incorrect")
+        (published.path / "data" / "extra").mkdir()
 
     with pytest.raises(VerificationError):
-        publish_stage(stage)
+        publish_fixture(second)
+
+    assert second.is_dir()
+    assert (second / "outputs" / "data" / "result.txt").read_bytes() == CONTENTS
+
+
+def test_existing_corruption_precedes_publication_conflict(tmp_path: Path) -> None:
+    root = tmp_path / "root"
+    first = make_stage(root)
+    second = make_stage(root, contents=b"different output")
+    published = publish_fixture(first)
+    (published.path / "data" / "result.txt").unlink()
+
+    with pytest.raises(VerificationError):
+        publish_fixture(second)
+
+    assert second.is_dir()
+
+
+@pytest.mark.parametrize(
+    ("arguments", "expected_status"),
+    [
+        ([], 2),
+        (["--file", "missing.txt"], 3),
+        (["--directory", "missing"], 3),
+        (["--file", "../escape"], 2),
+        (["--file", "manifest.json"], 2),
+        (["--file", "standalone.txt", "--file", "standalone.txt"], 2),
+        (["--directory", "data", "--file", "data/result.txt"], 2),
+    ],
+)
+def test_invalid_selectors_are_not_published(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    arguments: list[str],
+    expected_status: int,
+) -> None:
+    root = tmp_path / "root"
+    stage = make_stage(root)
+
+    status = main(["publish", "--stage", str(stage), *arguments])
+
+    captured = capsys.readouterr()
+    assert status == expected_status
+    assert captured.out == ""
+    assert captured.err
+    assert stage.is_dir()
+    assert not artifact_directory(root, NAME, VERSION).exists()
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        ["--directory", "standalone.txt"],
+        ["--file", "data"],
+    ],
+)
+def test_selector_type_mismatch_is_rejected(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    arguments: list[str],
+) -> None:
+    root = tmp_path / "root"
+    stage = make_stage(root)
+
+    status = main(["publish", "--stage", str(stage), *arguments])
+
+    captured = capsys.readouterr()
+    assert status != 0
+    assert captured.out == ""
+    assert captured.err
+    assert stage.is_dir()
+    assert not artifact_directory(root, NAME, VERSION).exists()
+
+
+@pytest.mark.parametrize("kind", ["file", "directory"])
+def test_selected_symlink_is_rejected(tmp_path: Path, kind: str) -> None:
+    root = tmp_path / "root"
+    stage = make_stage(root)
+    target = tmp_path / "target"
+    link = stage / "outputs" / "link"
+    if kind == "directory":
+        target.mkdir()
+    else:
+        target.write_bytes(b"outside")
+    _make_symlink(link, target, directory=kind == "directory")
+
+    with pytest.raises(VerificationError):
+        if kind == "directory":
+            publish_stage(stage, directories=("link",))
+        else:
+            publish_stage(stage, files=("link",))
 
     assert stage.is_dir()
-    assert not (stage / "manifest.json").exists()
+    assert not artifact_directory(root, NAME, VERSION).exists()
 
 
-@pytest.mark.parametrize("failed_name", ["manifest.json", "receipt.json"])
-def test_metadata_write_failure_rolls_back(
-    tmp_path: Path,
-    source_lockfile: dict[str, object],
-    monkeypatch: pytest.MonkeyPatch,
-    failed_name: str,
+def test_symlink_inside_selected_directory_is_rejected(tmp_path: Path) -> None:
+    root = tmp_path / "root"
+    stage = make_stage(root)
+    target = tmp_path / "target"
+    target.write_bytes(b"outside")
+    _make_symlink(stage / "outputs" / "data" / "link", target)
+
+    with pytest.raises(VerificationError):
+        publish_fixture(stage)
+
+    assert stage.is_dir()
+    assert target.read_bytes() == b"outside"
+    assert not artifact_directory(root, NAME, VERSION).exists()
+
+
+def test_special_file_inside_selected_directory_is_rejected(tmp_path: Path) -> None:
+    mkfifo = getattr(os, "mkfifo", None)
+    if mkfifo is None:
+        pytest.skip("FIFO creation is unavailable")
+    root = tmp_path / "root"
+    stage = make_stage(root)
+    try:
+        mkfifo(stage / "outputs" / "data" / "fifo")
+    except (NotImplementedError, OSError) as error:
+        pytest.skip(f"FIFO creation unavailable: {error}")
+
+    with pytest.raises(VerificationError):
+        publish_fixture(stage)
+
+    assert stage.is_dir()
+    assert not artifact_directory(root, NAME, VERSION).exists()
+
+
+def test_rename_failure_retains_workspaces(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from dbmgr.publication import _write_metadata
-
-    stage = make_stage(tmp_path.resolve() / "root", source_lockfile)
-
-    def fail_after_write(
-        path: Path, payload: dict[str, object], created: list[Path]
-    ) -> None:
-        _write_metadata(path, payload, created)
-        if path.name == failed_name:
-            raise OSError("simulated metadata failure")
-
-    with monkeypatch.context() as patch:
-        patch.setattr("dbmgr.publication._write_metadata", fail_after_write)
-        with pytest.raises(OSError, match="simulated metadata failure"):
-            publish_stage(stage)
-
-    assert (stage / "data/source.txt").read_bytes() == CONTENTS
-    assert (stage / "stage.json").is_file()
-    assert not (stage / "manifest.json").exists()
-    assert not (stage / "receipt.json").exists()
-    assert publish_stage(stage).status == "published"
-
-
-def test_rename_failure_rolls_back_metadata(
-    tmp_path: Path,
-    source_lockfile: dict[str, object],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    stage = make_stage(tmp_path.resolve() / "root", source_lockfile)
+    root = tmp_path / "root"
+    stage = make_stage(root)
+    staging = root / ".staging"
+    before = set(staging.iterdir())
 
     def fail_rename(*args: object, **kwargs: object) -> None:
         raise OSError("simulated rename failure")
 
     with monkeypatch.context() as patch:
-        patch.setattr("dbmgr.publication.os.rename", fail_rename)
-        with pytest.raises(OSError, match="simulated rename failure"):
-            publish_stage(stage)
+        patch.setattr(publication.os, "rename", fail_rename)
+        with pytest.raises(OSError, match="simulated rename failure") as error:
+            publish_fixture(stage)
 
-    assert (stage / "data/source.txt").read_bytes() == CONTENTS
-    assert (stage / "stage.json").is_file()
-    assert not (stage / "manifest.json").exists()
-    assert not (stage / "receipt.json").exists()
-    assert publish_stage(stage).status == "published"
-
-
-def test_rollback_failure_is_reported_and_stage_retained(
-    tmp_path: Path,
-    source_lockfile: dict[str, object],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    stage = make_stage(tmp_path.resolve() / "root", source_lockfile)
-    original_unlink = Path.unlink
-
-    def fail_rename(*args: object, **kwargs: object) -> None:
-        raise OSError("simulated rename failure")
-
-    def fail_receipt_unlink(path: Path, *args: Any, **kwargs: Any) -> None:
-        if path == stage / "receipt.json":
-            raise OSError("simulated rollback failure")
-        original_unlink(path, *args, **kwargs)
-
-    with monkeypatch.context() as patch:
-        patch.setattr("dbmgr.publication.os.rename", fail_rename)
-        patch.setattr(Path, "unlink", fail_receipt_unlink)
-        with pytest.raises(OSError, match="simulated rollback failure") as error:
-            publish_stage(stage)
-
-    assert isinstance(error.value.__cause__, OSError)
-    assert "simulated rename failure" in str(error.value.__cause__)
-    assert (stage / "data/source.txt").read_bytes() == CONTENTS
-    assert (stage / "stage.json").is_file()
-    assert not (stage / "manifest.json").exists()
-    assert (stage / "receipt.json").is_file()
-    (stage / "receipt.json").unlink()
-    assert publish_stage(stage).status == "published"
-
-
-def test_cross_filesystem_publication_is_rejected(
-    tmp_path: Path,
-    source_lockfile: dict[str, object],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    root = tmp_path.resolve() / "root"
-    stage = make_stage(root, source_lockfile)
-    artifacts = cast(dict[str, object], source_lockfile["artifacts"])
-    destination = artifact_directory(root, next(iter(artifacts)))
-    original_lstat = Path.lstat
-
-    def simulated_lstat(path: Path, *args: Any, **kwargs: Any) -> Any:
-        result = original_lstat(path, *args, **kwargs)
-        if path == destination.parent:
-            values = list(result)
-            values[2] = result.st_dev + 1
-            return type(result)(values)
-        return result
-
-    with monkeypatch.context() as patch:
-        patch.setattr(Path, "lstat", simulated_lstat)
-        with pytest.raises(OSError, match="must share a filesystem"):
-            publish_stage(stage)
-
+    retained = set(staging.iterdir()) - before
     assert stage.is_dir()
-    assert not destination.exists()
-    assert not (stage / "manifest.json").exists()
-    assert not (stage / "receipt.json").exists()
-    assert publish_stage(stage).status == "published"
+    assert len(retained) == 1
+    workspace = retained.pop()
+    assert workspace.is_dir()
+    diagnostics = "\n".join([str(error.value), *getattr(error.value, "__notes__", [])])
+    assert str(stage) in diagnostics
+    assert str(workspace) in diagnostics
+    assert not artifact_directory(root, NAME, VERSION).exists()
 
 
-def test_explicit_traversal_rejected(
-    tmp_path: Path, source_lockfile: dict[str, object]
-) -> None:
-    stage = make_stage(tmp_path.resolve() / "root", source_lockfile)
+def test_explicit_stage_traversal_is_rejected(tmp_path: Path) -> None:
+    stage = make_stage(tmp_path / "root")
     argument = str(stage.parent / "unused") + "/../" + stage.name
 
     with pytest.raises(StorageValidationError, match="traversal"):
-        publish_stage(argument)
+        publish_fixture(Path(argument))
+
+    assert stage.is_dir()
 
 
 def test_publication_is_offline(
-    tmp_path: Path,
-    source_lockfile: dict[str, object],
-    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    stage = make_stage(tmp_path.resolve() / "root", source_lockfile)
+    stage = make_stage(tmp_path / "root")
 
     def fail_network(*args: object, **kwargs: object) -> None:
         raise AssertionError("publication must not access the network")
 
     monkeypatch.setattr("socket.create_connection", fail_network)
     monkeypatch.setattr("urllib.request.urlopen", fail_network)
-    assert publish_stage(stage).status == "published"
+
+    assert publish_fixture(stage).status == "published"
 
 
 def test_publish_cli_prints_only_path(
-    tmp_path: Path,
-    source_lockfile: dict[str, object],
-    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    root = tmp_path.resolve() / "root"
-    stage = make_stage(root, source_lockfile)
-    artifacts = cast(dict[str, object], source_lockfile["artifacts"])
-    destination = artifact_directory(root, next(iter(artifacts)))
+    root = tmp_path / "root"
+    stage = make_stage(root)
+    destination = artifact_directory(root, NAME, VERSION)
 
-    status = main(["publish", "--stage", str(stage)])
+    status = main(
+        [
+            "publish",
+            "--stage",
+            str(stage),
+            "--file",
+            "standalone.txt",
+            "--directory",
+            "data",
+        ]
+    )
 
     captured = capsys.readouterr()
     assert status == 0
     assert captured.out == f"{destination}\n"
     assert captured.err == ""
     assert destination.is_dir()
+    assert not stage.exists()
 
 
-def test_publish_cli_json_and_already_published(
-    tmp_path: Path,
-    source_lockfile: dict[str, object],
-    capsys: pytest.CaptureFixture[str],
+def test_publish_cli_json_and_record(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    root = tmp_path.resolve() / "root"
-    first = make_stage(root, source_lockfile)
-    second = make_stage(root, source_lockfile)
+    root = tmp_path / "root"
+    first = make_stage(root)
+    second = make_stage(root)
+    record = tmp_path / "publish.json"
+    destination = artifact_directory(root, NAME, VERSION)
 
-    assert main(["publish", "--stage", str(first), "--json"]) == 0
-    first_output = capsys.readouterr()
-    first_payload = json.loads(first_output.out)
-    assert set(first_payload) == {"artifact_id", "path", "content_digest", "status"}
-    assert first_payload["status"] == "published"
-    assert first_output.out == (
-        json.dumps(first_payload, sort_keys=True, separators=(",", ":")) + "\n"
+    assert (
+        main(
+            [
+                "publish",
+                "--stage",
+                str(first),
+                "--file",
+                "standalone.txt",
+                "--directory",
+                "data",
+                "--record",
+                str(record),
+                "--json",
+            ]
+        )
+        == 0
     )
-    assert first_output.err == ""
+    captured = capsys.readouterr()
+    expected = {
+        "schema_version": 1,
+        "status": "published",
+        "name": NAME,
+        "version": VERSION,
+        "location": str(destination),
+    }
+    assert json.loads(captured.out) == expected
+    assert json.loads(record.read_text(encoding="utf-8")) == expected
+    assert captured.err == ""
 
-    assert main(["publish", "--stage", str(second), "--json"]) == 0
-    second_output = capsys.readouterr()
-    second_payload = json.loads(second_output.out)
-    assert second_payload == {**first_payload, "status": "already_published"}
-    assert second_output.out == (
-        json.dumps(second_payload, sort_keys=True, separators=(",", ":")) + "\n"
+    assert (
+        main(
+            [
+                "publish",
+                "--stage",
+                str(second),
+                "--directory",
+                "data",
+                "--file",
+                "standalone.txt",
+                "--json",
+            ]
+        )
+        == 0
     )
-    assert second_output.err == ""
-    assert second.is_dir()
+    captured = capsys.readouterr()
+    assert json.loads(captured.out) == {**expected, "status": "already_exists"}
+    assert captured.err == ""
+    assert not second.exists()
 
 
 @pytest.mark.parametrize(
@@ -527,25 +611,25 @@ def test_publish_cli_json_and_already_published(
         ("io", 6),
     ],
 )
-def test_publish_cli_failures(
+def test_publish_cli_failure_codes(
     tmp_path: Path,
-    source_lockfile: dict[str, object],
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     failure: str,
     expected_status: int,
 ) -> None:
-    root = tmp_path.resolve() / "root"
-    stage = make_stage(root, source_lockfile)
+    root = tmp_path / "root"
+    stage = make_stage(root)
     if failure == "metadata":
         (stage / "stage.json").write_text("{", encoding="utf-8")
     elif failure == "missing":
-        stage = stage.parent / "missing"
+        (stage / "outputs" / "standalone.txt").unlink()
     elif failure == "verification":
-        (stage / "data/source.txt").write_bytes(b"incorrect")
+        published = publish_fixture(make_stage(root))
+        (published.path / "data" / "result.txt").write_bytes(b"x" * len(CONTENTS))
     elif failure == "conflict":
-        publish_stage(make_stage(root, source_lockfile))
-        (stage / "data/extra").write_bytes(b"extra")
+        publish_fixture(make_stage(root))
+        (stage / "outputs" / "data" / "result.txt").write_bytes(b"different")
     else:
 
         def fail_publish(*args: object, **kwargs: object) -> None:
@@ -553,21 +637,31 @@ def test_publish_cli_failures(
 
         monkeypatch.setattr("dbmgr.cli.publish_stage", fail_publish)
 
-    status = main(["publish", "--stage", str(stage)])
+    status = main(
+        [
+            "publish",
+            "--stage",
+            str(stage),
+            "--file",
+            "standalone.txt",
+            "--directory",
+            "data",
+        ]
+    )
 
     captured = capsys.readouterr()
     assert status == expected_status
     assert captured.out == ""
-    assert captured.err.startswith("dbmgr: ")
-    if failure != "missing":
-        assert stage.is_dir()
+    assert captured.err
+    assert stage.is_dir()
 
 
 def test_publish_cli_requires_stage(capsys: pytest.CaptureFixture[str]) -> None:
     with pytest.raises(SystemExit) as error:
-        main(["publish"])
+        main(["publish", "--file", "result.txt"])
 
     captured = capsys.readouterr()
     assert error.value.code == 2
     assert captured.out == ""
     assert "required" in captured.err
+    assert "--stage" in captured.err
