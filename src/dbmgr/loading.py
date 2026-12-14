@@ -136,7 +136,7 @@ def _parse_document(path: str | Path, error_type: type[ValueError]) -> object:
 
 
 def load_definition(path: str | Path) -> dict[str, object]:
-    """Load an artifact declaration containing name, version, and downloads.
+    """Load a download or external-acquisition artifact declaration.
 
     YAML versions must be quoted to preserve their string type. Filesystem
     ``OSError`` exceptions are allowed to propagate.
