@@ -17,7 +17,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urljoin
 from urllib.request import HTTPRedirectHandler, OpenerDirector, Request, build_opener
 
-from dbmgr.definition import validate_definition
+from dbmgr.definition import DefinitionValidationError, validate_definition
 from dbmgr.filesystem import (
     _create_directory_path,
     _require_directory_path,
@@ -211,6 +211,10 @@ def fetch(definition: object, root: str | Path) -> FetchResult:
 
     validate_definition(definition)
     declaration = deepcopy(cast(dict[str, object], definition))
+    if "acquisition" in declaration:
+        raise DefinitionValidationError(
+            "external acquisition is not supported by fetch; use dbmgr prepare"
+        )
     name = cast(str, declaration["name"])
     version = cast(str, declaration["version"])
     root_path = _validated_absolute_path(

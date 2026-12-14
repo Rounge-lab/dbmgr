@@ -1,260 +1,364 @@
 import hashlib
-import importlib
 import json
-import socket
 from pathlib import Path
-from typing import NoReturn, cast
+from typing import NoReturn
 
 import pytest
 
+import dbmgr.cli as cli
 import dbmgr.fetching as fetching
 from dbmgr.cli import main
-from dbmgr.fetching import FetchError
+from dbmgr.fetching import FetchError, FetchResult
 from dbmgr.publication import publish_stage
-from dbmgr.storage import StorageValidationError
-
-# Reuse the loopback server and stage helpers from the acquisition tests.
-_fetch_tests = importlib.import_module("test_fetching")
-http_server = _fetch_tests.http_server
+from dbmgr.storage import create_stage
+from dbmgr.verification import VerificationError
 
 
-def _forbid_network(monkeypatch: pytest.MonkeyPatch) -> None:
-    def forbidden(*args: object, **kwargs: object) -> NoReturn:
-        raise AssertionError("network access or opener construction is forbidden")
-
-    monkeypatch.setattr(fetching, "build_opener", forbidden)
-    monkeypatch.setattr(socket, "create_connection", forbidden)
-
-
-@pytest.fixture
-def source_stage(tmp_path: Path) -> tuple[Path, str]:
-    stage = cast(
-        Path,
-        _fetch_tests._create_source_stage(
-            tmp_path.resolve() / "root", {"data/source.txt": b"source fixture\n"}
-        ),
-    )
-    (stage / "data").mkdir()
-    (stage / "data/source.txt").write_bytes(b"source fixture\n")
-    metadata = json.loads((stage / "stage.json").read_text(encoding="utf-8"))
-    return stage, cast(str, metadata["artifact_id"])
-
-
-def _assert_stage_metadata_unchanged(stage: Path, original: bytes) -> None:
-    assert (stage / "stage.json").read_bytes() == original
-    assert not (stage / "manifest.json").exists()
-    assert not (stage / "receipt.json").exists()
-
-
-def _expected_record(
-    stage: Path, source_id: str, contents: bytes, status: str
-) -> dict[str, object]:
+def declaration() -> dict[str, object]:
     return {
-        "schema_version": 1,
-        "artifact_id": source_id,
-        "path": str(stage),
-        "files": [
+        "name": "source",
+        "version": "1",
+        "downloads": [
             {
                 "path": "data/source.txt",
-                "size": len(contents),
-                "sha256": hashlib.sha256(contents).hexdigest(),
-                "status": status,
+                "url": "https://example.org/source",
+                "sha256": hashlib.sha256(b"source fixture\n").hexdigest(),
             }
         ],
     }
 
 
-def test_fetch_default_output(
-    source_stage: tuple[Path, str],
+@pytest.fixture
+def definition_file(tmp_path: Path) -> Path:
+    path = tmp_path / "definition.json"
+    path.write_text(json.dumps(declaration()), encoding="utf-8")
+    return path
+
+
+def _forbid_network(monkeypatch: pytest.MonkeyPatch) -> None:
+    def forbidden(*args: object, **kwargs: object) -> NoReturn:
+        raise AssertionError("network acquisition is forbidden")
+
+    monkeypatch.setattr(fetching, "build_opener", forbidden)
+
+
+@pytest.mark.parametrize("as_json", [False, True])
+def test_fetch_staged_output_and_forwarding(
+    tmp_path: Path,
+    definition_file: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    as_json: bool,
 ) -> None:
-    stage, _ = source_stage
-    metadata = (stage / "stage.json").read_bytes()
+    root = tmp_path / "root"
+    stage = create_stage(declaration(), root).path
+    calls: list[tuple[object, str | Path]] = []
     _forbid_network(monkeypatch)
 
-    assert main(["fetch", "--stage", str(stage)]) == 0
+    def fake_fetch(definition: object, root: str | Path) -> FetchResult:
+        calls.append((definition, root))
+        return FetchResult(
+            name="source",
+            version="1",
+            status="staged",
+            stage=stage,
+            location=None,
+        )
 
-    captured = capsys.readouterr()
-    assert captured.out == f"{stage}\n"
-    assert captured.err == ""
-    _assert_stage_metadata_unchanged(stage, metadata)
-
-
-@pytest.mark.parametrize("offline", [False, True])
-def test_fetch_json_output(
-    source_stage: tuple[Path, str],
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    offline: bool,
-) -> None:
-    stage, source_id = source_stage
-    metadata = (stage / "stage.json").read_bytes()
-    _forbid_network(monkeypatch)
-    arguments = ["fetch", "--stage", str(stage), "--json"]
-    if offline:
-        arguments.append("--offline")
+    monkeypatch.setattr(cli, "fetch", fake_fetch)
+    arguments = [
+        "fetch",
+        "--definition",
+        str(definition_file),
+        "--root",
+        str(root),
+    ]
+    if as_json:
+        arguments.append("--json")
 
     assert main(arguments) == 0
-
     captured = capsys.readouterr()
-    expected = _expected_record(stage, source_id, b"source fixture\n", "existing")
-    assert json.loads(captured.out) == expected
-    assert (
-        captured.out
-        == json.dumps(expected, sort_keys=True, separators=(",", ":")) + "\n"
-    )
+    assert calls == [(declaration(), str(root))]
     assert captured.err == ""
-    _assert_stage_metadata_unchanged(stage, metadata)
 
-
-def test_fetch_offline_missing(
-    source_stage: tuple[Path, str],
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    stage, _ = source_stage
-    source = stage / "data/source.txt"
-    source.unlink()
-    _forbid_network(monkeypatch)
-
-    assert main(["fetch", "--stage", str(stage), "--offline"]) == 3
-
-    captured = capsys.readouterr()
-    assert captured.out == ""
-    assert "data/source.txt" in captured.err
-    assert "offline" in captured.err
-    assert not source.exists()
-
-
-def test_fetch_existing_mismatch(
-    source_stage: tuple[Path, str],
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    stage, _ = source_stage
-    source = stage / "data/source.txt"
-    source.write_bytes(b"wrong")
-    _forbid_network(monkeypatch)
-
-    assert main(["fetch", "--stage", str(stage)]) == 4
-
-    captured = capsys.readouterr()
-    assert captured.out == ""
-    assert "checksum mismatch" in captured.err
-    assert source.read_bytes() == b"wrong"
-
-
-def test_fetch_missing_acquisition(
-    source_stage: tuple[Path, str],
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    stage, _ = source_stage
-    (stage / "data/source.txt").unlink()
-    _forbid_network(monkeypatch)
-
-    assert main(["fetch", "--stage", str(stage)]) == 2
-
-    captured = capsys.readouterr()
-    assert captured.out == ""
-    assert "acquisition" in captured.err
-
-
-def test_fetch_malformed_metadata(
-    source_stage: tuple[Path, str],
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    stage, _ = source_stage
-    (stage / "stage.json").write_text("{", encoding="utf-8")
-    _forbid_network(monkeypatch)
-
-    assert main(["fetch", "--stage", str(stage)]) == 2
-    assert capsys.readouterr().out == ""
-
-
-@pytest.mark.parametrize("missing", ["stage", "metadata"])
-def test_fetch_missing_stage_or_metadata(
-    source_stage: tuple[Path, str],
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    missing: str,
-) -> None:
-    stage, _ = source_stage
-    if missing == "stage":
-        stage = stage.parent / "missing"
+    if as_json:
+        expected = {
+            "schema_version": 1,
+            "status": "staged",
+            "name": "source",
+            "version": "1",
+            "stage": str(stage),
+            "location": None,
+        }
+        assert json.loads(captured.out) == expected
+        assert captured.out == (
+            json.dumps(expected, sort_keys=True, separators=(",", ":")) + "\n"
+        )
     else:
-        (stage / "stage.json").unlink()
+        assert captured.out == f"{stage}\n"
+
+
+@pytest.mark.parametrize("as_json", [False, True])
+def test_fetch_reuses_verified_installation(
+    tmp_path: Path,
+    definition_file: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    as_json: bool,
+) -> None:
+    root = tmp_path / "root"
+    stage = create_stage(declaration(), root).path
+    (stage / "outputs" / "database").mkdir()
+    (stage / "outputs" / "database" / "data").write_bytes(b"published data")
+    installed = publish_stage(stage, directories=["database"]).path
+    before = {
+        path.relative_to(installed).as_posix(): path.read_bytes()
+        for path in installed.rglob("*")
+        if path.is_file()
+    }
     _forbid_network(monkeypatch)
 
-    assert main(["fetch", "--stage", str(stage)]) == 3
+    arguments = [
+        "fetch",
+        "--definition",
+        str(definition_file),
+        "--root",
+        str(root),
+    ]
+    if as_json:
+        arguments.append("--json")
+
+    assert main(arguments) == 0
     captured = capsys.readouterr()
-    assert captured.out == ""
-    assert captured.err
+
+    if as_json:
+        assert json.loads(captured.out) == {
+            "schema_version": 1,
+            "status": "already_exists",
+            "name": "source",
+            "version": "1",
+            "stage": None,
+            "location": str(installed),
+        }
+        assert captured.err == ""
+    else:
+        assert captured.out == ""
+        assert captured.err == "already exists\n"
+
+    assert {
+        path.relative_to(installed).as_posix(): path.read_bytes()
+        for path in installed.rglob("*")
+        if path.is_file()
+    } == before
+    assert list((root / ".staging").iterdir()) == []
 
 
 @pytest.mark.parametrize(
-    "error",
+    ("failure", "expected"),
     [
-        FetchError("simulated transfer failure"),
-        OSError("simulated filesystem failure"),
+        ("missing-definition", 6),
+        ("invalid-definition", 2),
+        ("external-definition", 2),
     ],
 )
-def test_fetch_io_exception_mapping(
+def test_definition_failures_do_not_acquire(
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
-    error: OSError,
+    failure: str,
+    expected: int,
+) -> None:
+    definition = tmp_path / "definition.json"
+    root = tmp_path / "root"
+
+    if failure == "invalid-definition":
+        definition.write_text("{}", encoding="utf-8")
+    elif failure == "external-definition":
+        definition.write_text(
+            json.dumps(
+                {
+                    "name": "source",
+                    "version": "1",
+                    "acquisition": {"schema_version": 1, "mode": "external"},
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    _forbid_network(monkeypatch)
+
+    assert (
+        main(
+            [
+                "fetch",
+                "--definition",
+                str(definition),
+                "--root",
+                str(root),
+            ]
+        )
+        == expected
+    )
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err
+    if failure == "external-definition":
+        assert "use dbmgr prepare" in captured.err
+    assert not root.exists()
+
+
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        (FetchError("simulated transfer failure"), 6),
+        (OSError("simulated filesystem failure"), 6),
+        (FileNotFoundError("simulated acquisition disappearance"), 6),
+        (VerificationError("simulated checksum mismatch"), 4),
+    ],
+)
+def test_fetch_exception_mapping(
+    tmp_path: Path,
+    definition_file: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    error: Exception,
+    expected: int,
 ) -> None:
     def fail(*args: object, **kwargs: object) -> NoReturn:
         raise error
 
-    monkeypatch.setattr("dbmgr.cli.fetch_stage", fail)
+    monkeypatch.setattr(cli, "fetch", fail)
 
-    assert main(["fetch", "--stage", "stage", "--offline"]) == 6
+    assert (
+        main(
+            [
+                "fetch",
+                "--definition",
+                str(definition_file),
+                "--root",
+                str(tmp_path / "root"),
+            ]
+        )
+        == expected
+    )
+
     captured = capsys.readouterr()
     assert captured.out == ""
     assert str(error) in captured.err
 
 
-@pytest.mark.parametrize("offline", [False, True])
-def test_fetch_option_forwarding(
-    source_stage: tuple[Path, str],
+def test_fetch_record_matches_json(
+    tmp_path: Path,
+    definition_file: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
-    offline: bool,
 ) -> None:
-    stage, _ = source_stage
-    metadata = (stage / "stage.json").read_bytes()
-    calls: list[tuple[str | Path, bool]] = []
-    _forbid_network(monkeypatch)
+    root = tmp_path / "root"
+    stage = create_stage(declaration(), root).path
+    record = tmp_path / "record.json"
 
-    def wrapper(path: str | Path, *, offline: bool = False) -> fetching.FetchResult:
-        calls.append((path, offline))
-        return fetching.fetch_stage(path, offline=offline)
+    def fake_fetch(definition: object, root: str | Path) -> FetchResult:
+        return FetchResult("source", "1", "staged", stage, None)
 
-    monkeypatch.setattr("dbmgr.cli.fetch_stage", wrapper)
-    arguments = ["fetch", "--stage", str(stage)]
-    if offline:
-        arguments.append("--offline")
+    monkeypatch.setattr(cli, "fetch", fake_fetch)
 
-    assert main(arguments) == 0
-    assert calls == [(str(stage), offline)]
+    assert (
+        main(
+            [
+                "fetch",
+                "--definition",
+                str(definition_file),
+                "--root",
+                str(root),
+                "--record",
+                str(record),
+                "--json",
+            ]
+        )
+        == 0
+    )
+
     captured = capsys.readouterr()
-    assert captured.out == f"{stage}\n"
     assert captured.err == ""
-    _assert_stage_metadata_unchanged(stage, metadata)
+    assert json.loads(record.read_text(encoding="utf-8")) == json.loads(captured.out)
 
 
-def test_fetch_requires_stage(capsys: pytest.CaptureFixture[str]) -> None:
+def test_fetch_record_failure_retains_stage(
+    tmp_path: Path,
+    definition_file: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    root = tmp_path / "root"
+    stage = create_stage(declaration(), root).path
+    record = tmp_path / "record.json"
+    record.write_bytes(b"existing record")
+
+    def fake_fetch(definition: object, root: str | Path) -> FetchResult:
+        return FetchResult("source", "1", "staged", stage, None)
+
+    monkeypatch.setattr(cli, "fetch", fake_fetch)
+
+    assert (
+        main(
+            [
+                "fetch",
+                "--definition",
+                str(definition_file),
+                "--root",
+                str(root),
+                "--record",
+                str(record),
+            ]
+        )
+        == 6
+    )
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert f"retained stage: {stage}" in captured.err
+    assert stage.is_dir()
+    assert record.read_bytes() == b"existing record"
+
+
+def test_fetch_requires_definition_and_root(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     with pytest.raises(SystemExit) as error:
         main(["fetch"])
 
     captured = capsys.readouterr()
     assert error.value.code == 2
     assert captured.out == ""
-    assert "required" in captured.err
-    assert "--stage" in captured.err
+    assert "--definition" in captured.err
+    assert "--root" in captured.err
+
+
+@pytest.mark.parametrize("legacy_option", ["--stage", "--offline"])
+def test_fetch_rejects_legacy_options(
+    capsys: pytest.CaptureFixture[str],
+    legacy_option: str,
+) -> None:
+    arguments = [
+        "fetch",
+        "--definition",
+        "definition.json",
+        "--root",
+        "root",
+        legacy_option,
+    ]
+    if legacy_option == "--stage":
+        arguments.append("stage")
+
+    with pytest.raises(SystemExit) as error:
+        main(arguments)
+
+    captured = capsys.readouterr()
+    assert error.value.code == 2
+    assert captured.out == ""
+    assert "unrecognized arguments" in captured.err
+    assert legacy_option in captured.err
 
 
 def test_fetch_help(capsys: pytest.CaptureFixture[str]) -> None:
@@ -263,133 +367,10 @@ def test_fetch_help(capsys: pytest.CaptureFixture[str]) -> None:
 
     captured = capsys.readouterr()
     assert error.value.code == 0
-    assert "--stage" in captured.out
-    assert "--offline" in captured.out
+    assert "--definition" in captured.out
+    assert "--root" in captured.out
+    assert "--record" in captured.out
     assert "--json" in captured.out
+    assert "--stage" not in captured.out
+    assert "--offline" not in captured.out
     assert captured.err == ""
-
-
-@pytest.mark.parametrize("as_json", [False, True])
-def test_fetch_cli_download(
-    tmp_path: Path,
-    http_server: object,
-    capsys: pytest.CaptureFixture[str],
-    as_json: bool,
-) -> None:
-    server = _fetch_tests.cast(_fetch_tests.ServerState, http_server)
-    contents = b"downloaded source"
-    server.responses["/source"] = _fetch_tests.Response(body=contents)
-    stage = cast(
-        Path,
-        _fetch_tests._create_source_stage(
-            tmp_path.resolve() / "root",
-            {"data/source.txt": contents},
-            {"data/source.txt": [server.url("/source")]},
-        ),
-    )
-    metadata = (stage / "stage.json").read_bytes()
-    source_id = cast(str, json.loads(metadata)["artifact_id"])
-    arguments = ["fetch", "--stage", str(stage)]
-    if as_json:
-        arguments.append("--json")
-
-    assert main(arguments) == 0
-
-    captured = capsys.readouterr()
-    assert captured.err == ""
-    assert server.requests == ["/source"]
-    assert (stage / "data/source.txt").read_bytes() == contents
-    if as_json:
-        expected = _expected_record(stage, source_id, contents, "downloaded")
-        assert json.loads(captured.out) == expected
-        assert (
-            captured.out
-            == json.dumps(expected, sort_keys=True, separators=(",", ":")) + "\n"
-        )
-    else:
-        assert captured.out == f"{stage}\n"
-    _assert_stage_metadata_unchanged(stage, metadata)
-    assert list(stage.rglob(".dbmgr-fetch-*")) == []
-
-
-@pytest.mark.parametrize(
-    ("checksum_mismatch", "exit_code"),
-    [(False, 6), (True, 4)],
-)
-def test_fetch_cli_exhausted_mirrors(
-    tmp_path: Path,
-    http_server: object,
-    capsys: pytest.CaptureFixture[str],
-    checksum_mismatch: bool,
-    exit_code: int,
-) -> None:
-    server = _fetch_tests.cast(_fetch_tests.ServerState, http_server)
-    paths = ["/first?token=SECRET", "/second?token=SECRET"]
-    for path in paths:
-        server.responses[path] = _fetch_tests.Response(
-            status=200 if checksum_mismatch else 503,
-            body=b"SECRET",
-            reason="SECRET",
-        )
-    urls = [server.url(path) for path in paths]
-    stage = cast(
-        Path,
-        _fetch_tests._create_source_stage(
-            tmp_path.resolve() / "root",
-            {"data/source.txt": b"expected"},
-            {"data/source.txt": urls},
-        ),
-    )
-
-    assert main(["fetch", "--stage", str(stage)]) == exit_code
-
-    captured = capsys.readouterr()
-    assert captured.out == ""
-    assert "SECRET" not in captured.err
-    assert all(url not in captured.err for url in urls)
-    assert "mirror 1" in captured.err
-    assert "mirror 2" in captured.err
-    assert server.requests == paths
-    assert not (stage / "data/source.txt").exists()
-    assert list(stage.rglob(".dbmgr-fetch-*")) == []
-
-
-def test_fetch_cli_offline_with_urls(
-    tmp_path: Path,
-    http_server: object,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    server = _fetch_tests.cast(_fetch_tests.ServerState, http_server)
-    stage = cast(
-        Path,
-        _fetch_tests._create_source_stage(
-            tmp_path.resolve() / "root",
-            {"data/source.txt": b"expected"},
-            {"data/source.txt": [server.url("/source")]},
-        ),
-    )
-    _forbid_network(monkeypatch)
-
-    assert main(["fetch", "--stage", str(stage), "--offline"]) == 3
-
-    captured = capsys.readouterr()
-    assert captured.out == ""
-    assert "offline" in captured.err
-    assert server.requests == []
-    assert not (stage / "data").exists()
-
-
-def test_fetch_rejects_published_artifact_without_changes(
-    source_stage: tuple[Path, str],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    stage, _ = source_stage
-    published = publish_stage(stage).path
-    before = _fetch_tests._snapshot(published)
-    _forbid_network(monkeypatch)
-
-    with pytest.raises(StorageValidationError):
-        fetching.fetch_stage(published)
-
-    assert _fetch_tests._snapshot(published) == before

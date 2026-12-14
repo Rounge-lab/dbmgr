@@ -77,7 +77,14 @@ def _publication_worker(stage: str, start: Any, results: Any) -> None:
         )
         results.put((result.status, str(result.path)))
     except Exception as error:
-        results.put(("error", type(error).__name__, str(error)))
+        results.put(
+            (
+                "error",
+                type(error).__name__,
+                str(error),
+                tuple(getattr(error, "__notes__", ())),
+            )
+        )
 
 
 def _join_process(process: Any) -> None:
@@ -240,7 +247,10 @@ def test_concurrent_identical_publishers(tmp_path: Path) -> None:
 
     outcomes = _run_publishers(stages)
 
-    assert sorted(item[0] for item in outcomes) == ["already_exists", "published"]
+    assert sorted(item[0] for item in outcomes) == [
+        "already_exists",
+        "published",
+    ], repr(outcomes)
     assert outcomes[0][1] == outcomes[1][1]
     destination = Path(outcomes[0][1])
     assert destination == artifact_directory(root, NAME, VERSION)
@@ -257,9 +267,13 @@ def test_concurrent_different_publishers_conflict(tmp_path: Path) -> None:
 
     outcomes = _run_publishers(stages)
 
-    assert sorted(item[0] for item in outcomes) == ["error", "published"]
+    assert sorted(item[0] for item in outcomes) == [
+        "error",
+        "published",
+    ], repr(outcomes)
     failure = next(item for item in outcomes if item[0] == "error")
-    assert failure[1] == "PublicationConflictError"
+    assert failure[1] == "PublicationConflictError", repr(outcomes)
+
     destination = artifact_directory(root, NAME, VERSION)
     assert (destination / "data" / "result.txt").read_bytes() in {
         b"first output",

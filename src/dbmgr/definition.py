@@ -37,8 +37,16 @@ def _exact_fields(
     return mapping
 
 
-def _validate_definition_fields(definition: object) -> None:
-    declaration = _exact_fields(definition, {"name", "version", "downloads"}, "$")
+def _validate_definition_fields(definition: object) -> None:  # noqa: C901
+    if not isinstance(definition, dict):
+        _fail("$", "must be an object")
+
+    external = "acquisition" in definition
+    if external and "downloads" in definition:
+        _fail("$", "downloads and acquisition are mutually exclusive")
+
+    fields = {"name", "version", "acquisition" if external else "downloads"}
+    declaration = _exact_fields(definition, fields, "$")
 
     for field in ("name", "version"):
         validate_name_or_version(
@@ -46,6 +54,19 @@ def _validate_definition_fields(definition: object) -> None:
             f"$.{field}",
             DefinitionValidationError,
         )
+
+    if external:
+        acquisition = _exact_fields(
+            declaration["acquisition"],
+            {"schema_version", "mode"},
+            "$.acquisition",
+        )
+        acquisition_version = acquisition["schema_version"]
+        if type(acquisition_version) is not int or acquisition_version != 1:
+            _fail("$.acquisition.schema_version", "must be integer 1")
+        if acquisition["mode"] != "external":
+            _fail("$.acquisition.mode", 'must be "external"')
+        return
 
     downloads = declaration["downloads"]
     if not isinstance(downloads, list) or not downloads:
