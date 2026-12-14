@@ -267,22 +267,19 @@ def test_concurrent_different_publishers_conflict(tmp_path: Path) -> None:
 
     outcomes = _run_publishers(stages)
 
-    assert sorted(item[0] for item in outcomes) == ["error", "published"]
-    failure = next(item for item in outcomes if item[0] == "error")
-    assert failure[1] == "PublicationConflictError"
-    destination = artifact_directory(root, NAME, VERSION)
-    assert (destination / "data" / "result.txt").read_bytes() in {
-        b"first output",
-        b"second output",
-    }
-    assert sum(stage.exists() for stage in stages) == 1
-
     assert sorted(item[0] for item in outcomes) == [
         "error",
         "published",
     ], repr(outcomes)
     failure = next(item for item in outcomes if item[0] == "error")
     assert failure[1] == "PublicationConflictError", repr(outcomes)
+
+    destination = artifact_directory(root, NAME, VERSION)
+    assert (destination / "data" / "result.txt").read_bytes() in {
+        b"first output",
+        b"second output",
+    }
+    assert sum(stage.exists() for stage in stages) == 1
 
 
 @pytest.mark.parametrize("difference", ["contents", "selectors", "declaration"])
