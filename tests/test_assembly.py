@@ -259,6 +259,8 @@ def test_invalid_root_arguments(
     roots: tuple[Path, Path], which: str, invalid: str
 ) -> None:
     outputs, workspace = roots
+    _write(outputs, "file", b"data")
+
     source: str | Path = invalid if which == "outputs" else outputs
     destination: str | Path = invalid if which == "workspace" else workspace
 
@@ -281,6 +283,8 @@ def test_overlapping_roots_are_rejected(
     else:
         outputs = workspace / "child"
         outputs.mkdir()
+
+    _write(outputs, "file", b"data")
 
     with pytest.raises(StorageValidationError, match="overlap"):
         assemble_selected_outputs(outputs, workspace, (OutputSelector("file", "file"),))

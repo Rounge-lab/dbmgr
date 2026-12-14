@@ -78,6 +78,9 @@ def assert_failure_output(
         ["verify-external"],
         ["register"],
         ["explain"],
+        ["prepare"],
+        ["prepare", "--definition", "definition.json"],
+        ["prepare", "--root", "root"],
     ],
 )
 def test_parser_rejects_missing_options_and_removed_commands(
@@ -98,7 +101,7 @@ def test_top_level_help(capsys: pytest.CaptureFixture[str]) -> None:
 
     captured = capsys.readouterr()
     assert error.value.code == 0
-    assert "{fetch,publish,resolve}" in captured.out
+    assert "{fetch,prepare,publish,resolve}" in captured.out
     assert captured.err == ""
 
 
